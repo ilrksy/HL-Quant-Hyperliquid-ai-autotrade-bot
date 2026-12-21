@@ -1,14 +1,22 @@
+<div align="center">
+<a name="readme-top"></a>
+
+![HL Quant](./cover.png)
+
+<img src="./web/public/favicon.svg" width="60" height="60" alt="">
+
 # HL Quant
 
 A self-hosted trading research platform for Hyperliquid perpetuals. The browser, desktop and Android clients connect to one server for market data, simulation, order history and risk controls.
 
-**Start with paper trading.** Read the [risk controls](#risk-controls) and [backtest results](#backtest-results) before configuring an exchange account. Keep API keys and access tokens outside the repository.
+[Quick start](#quick-start)  ·  [Risk controls](#risk-controls)  ·  [Backtest results](#backtest-results)
 
-> **Read this first.** No trading system — with or without AI — can guarantee profit or "no losses". Leveraged perpetuals can lose your entire deposit. HL Quant is built to *control* risk (exchange-side stop on every trade, risk-per-trade sizing, daily loss limit, drawdown kill switch, pre-trade audit), not to remove it. The quant layer's backtests on real Hyperliquid data showed **no proven edge** (see [Backtest results](#backtest-results)). Start in paper mode, then testnet, and only trade money you can afford to lose.
+<kbd>Paper trading</kbd> <kbd>Backtesting</kbd> <kbd>Risk controls</kbd>
 
----
+</div>
 
-## Contents
+<details>
+<summary><strong>Table of contents</strong></summary>
 
 - [Architecture](#architecture)
 - [The company](#the-company)
@@ -23,6 +31,14 @@ A self-hosted trading research platform for Hyperliquid perpetuals. The browser,
 - [Backtest results](#backtest-results)
 - [Development](#development)
 - [Limitations](#limitations)
+
+</details>
+
+---
+
+**Start with paper trading.** Read the [risk controls](#risk-controls) and [backtest results](#backtest-results) before configuring an exchange account. Keep API keys and access tokens outside the repository.
+
+> **Read this first.** No trading system — with or without AI — can guarantee profit or "no losses". Leveraged perpetuals can lose your entire deposit. HL Quant is built to *control* risk (exchange-side stop on every trade, risk-per-trade sizing, daily loss limit, drawdown kill switch, pre-trade audit), not to remove it. The quant layer's backtests on real Hyperliquid data showed **no proven edge** (see [Backtest results](#backtest-results)). Start in paper mode, then testnet, and only trade money you can afford to lose.
 
 ## Architecture
 
@@ -222,3 +238,5 @@ tests/      vitest suites
 - Live trading supports Hyperliquid main perps (not HIP-3 builder markets or portfolio margin).
 - Desktop and Android builds are unsigned (SmartScreen/Gatekeeper/Play Protect warnings). There is no native iOS app; use the PWA.
 - Paper resting limit orders do not reserve margin, and paper liquidation prices are approximations.
+
+<p align="right"><a href="#readme-top">↑ Back to top</a></p>
