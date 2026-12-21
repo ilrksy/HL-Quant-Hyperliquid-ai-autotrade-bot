@@ -16,7 +16,21 @@
     <link rel="icon" type="image/png" sizes="192x192" href="./icons/icon-192.png" />
     <link rel="apple-touch-icon" href="./apple-touch-icon.png" />
     <title>HL Quant</title>
-  </head>
+  <style>
+    /* Keyboard, touch and reading contrast */
+    :focus-visible {outline:3px solid #50d2c1;outline-offset:3px;box-shadow:0 0 0 4px #0a1419}
+    ::selection {background:#0a1419;color:#50d2c1}
+    :where(button:not(:disabled),select,summary) {cursor:pointer}
+    :where(a,button,input,textarea,select) {scroll-margin-block:5rem}
+    @media (max-width:640px) {input:not([type=range]):not([type=checkbox]):not([type=radio]),textarea,select {font-size: max(16px,1em)}}
+    @media (prefers-reduced-motion:reduce) {
+      html {scroll-behavior:auto!important}
+      :where(button,a,input,nav,details), :where(button,a,nav) * {transition-duration:0s!important}
+      .animate-pulse,.animate-bounce,.animate-fade-rise,.animate-fade-rise-delay,.animate-fade-rise-delay-2 {animation:none!important}
+    }
+    table,output{font-variant-numeric:tabular-nums} .nav{scrollbar-width:thin;scroll-padding-inline:12px} @media(max-width:560px){.nav{overflow-x:auto}.nav button{white-space:nowrap;min-height:42px}}
+  </style>
+</head>
   <body>
     <div id="root"></div>
     <script type="module" src="/src/main.tsx"></script>
