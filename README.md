@@ -15,6 +15,23 @@ A self-hosted trading research platform for Hyperliquid perpetuals. The browser,
 
 </div>
 
+<!-- tour -->
+## Preview
+
+[![HL Quant](./tour.png)](./sample.mp4)
+
+[Watch the sample video](./sample.mp4) · [Open the full preview](./tour.png)
+
+Local preview with external requests blocked. Remote media and account data may be absent.
+
+### How to use this project
+
+1. Start with the research interface and leave exchange credentials unset.
+2. Load historical sample data and compare backtest periods.
+3. Review simulated drawdown and exposure. Keep live order submission disabled during the walkthrough.
+
+<!-- /tour -->
+
 <details>
 <summary><strong>Table of contents</strong></summary>
 
