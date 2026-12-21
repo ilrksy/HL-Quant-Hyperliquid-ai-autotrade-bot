@@ -1,6 +1,8 @@
 # HL Quant
 
-Self-hosted AI trading company for **Hyperliquid perpetuals**: a team of AI and quant agents (Boss, CEO, Auditor, managers and workers) runs a filtered pipeline every few seconds, with hard risk limits enforced in code, full history logs, Telegram control, and a fast flat dashboard that runs in the browser, as a Windows/Linux/macOS app and as an Android app. Every device connects to **one self-hosted server** through **one API** (server URL + token).
+A self-hosted trading research platform for Hyperliquid perpetuals. The browser, desktop and Android clients connect to one server for market data, simulation, order history and risk controls.
+
+**Start with paper trading.** Read the [risk controls](#risk-controls) and [backtest results](#backtest-results) before configuring an exchange account. Keep API keys and access tokens outside the repository.
 
 > **Read this first.** No trading system — with or without AI — can guarantee profit or "no losses". Leveraged perpetuals can lose your entire deposit. HL Quant is built to *control* risk (exchange-side stop on every trade, risk-per-trade sizing, daily loss limit, drawdown kill switch, pre-trade audit), not to remove it. The quant layer's backtests on real Hyperliquid data showed **no proven edge** (see [Backtest results](#backtest-results)). Start in paper mode, then testnet, and only trade money you can afford to lose.
 
