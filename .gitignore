@@ -9,3 +9,4 @@ release/
 .hoplite/
 *.keystore
 *.jks
+reports/

@@ -36,11 +36,15 @@ const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const HELP = [
   "<b>HL Quant bot</b>",
   "/status – account, bot and AI health",
+  "/digest – daily coordinator summary (regimes, Shield, decision needed)",
+  "/exam – walk-forward exam status & verdict",
+  "/rules – plain-English active Shield & regime rules",
   "/positions – open positions",
   "/pnl – profit and loss summary",
   "/pipeline – last pipeline cycle",
   "/ai – AI providers",
   "/logs – latest warnings and trades",
+  "/approve ID · /reject ID – approve or reject queued trades",
   "/arm – start autotrade (live needs <code>/arm confirm</code>)",
   "/disarm – stop new entries",
   "/kill confirm – close all bot positions and stop",
@@ -197,6 +201,30 @@ export class Telegram {
         return this.reply(chatId, HELP);
       case "/status":
         return this.reply(chatId, await this.statusText());
+      case "/digest":
+        return this.reply(chatId, `<pre>${esc(this.d.company.buildDailyDigest())}</pre>`);
+      case "/exam":
+        return this.reply(chatId, this.examText());
+      case "/rules": {
+        const s = this.d.settings.get();
+        return this.reply(chatId, [
+          `<b>Shield rules (${this.d.broker.mode.toUpperCase()})</b>`,
+          `Daily stop: -${(s.risk.dailyLossLimitPct * 100).toFixed(1)}% · Kill switch: -${(s.risk.maxDrawdownPct * 100).toFixed(1)}%`,
+          `Risk/trade: ${(s.risk.riskPerTradePct * 100).toFixed(2)}% · Max lev: ${s.risk.maxLeverage}x · Max pos: ${s.risk.maxPositions}`,
+          `Exam gate: ${s.bot.requireExamPass || this.d.broker.mode === "live" ? "REQUIRED" : "advisory"} · Human approval: ${s.bot.requireApproval ? "ON" : "OFF"}`,
+          `Night Shift: ${s.nightShift.enabled ? `${String(s.nightShift.hourUtc).padStart(2, "0")}:00 UTC → ${esc(s.nightShift.reportPath)}` : "off"}`,
+        ].join("\n"));
+      }
+      case "/approve": {
+        if (!args[0]) return this.reply(chatId, "Usage: <code>/approve ID</code>");
+        const r = await this.d.company.approvePending(args[0]);
+        return this.reply(chatId, r.ok ? `✅ Approved #${esc(args[0])}: filled ${r.filledSize} @ ${r.avgPx}` : `❌ Could not execute #${esc(args[0])}: ${esc(r.reason ?? "blocked")}`);
+      }
+      case "/reject": {
+        if (!args[0]) return this.reply(chatId, "Usage: <code>/reject ID</code>");
+        const ok = this.d.company.rejectPending(args[0], "rejected via Telegram");
+        return this.reply(chatId, ok ? `🚫 Rejected pending trade #${esc(args[0])}.` : `No pending trade #${esc(args[0])} found.`);
+      }
       case "/positions":
         return this.reply(chatId, await this.positionsText());
       case "/pnl":
@@ -209,8 +237,12 @@ export class Telegram {
         return this.reply(chatId, this.logsText(Math.min(20, Math.max(1, Number(args[0]) || 8))));
       case "/arm":
         if (this.d.broker.mode === "live" && args[0] !== "confirm") return this.reply(chatId, "LIVE mode uses real funds. Send <code>/arm confirm</code> to start.");
-        this.d.company.arm();
-        return this.reply(chatId, `Autotrade <b>ARMED</b> (${this.d.broker.mode}).`);
+        try {
+          this.d.company.arm();
+          return this.reply(chatId, `Autotrade <b>ARMED</b> (${this.d.broker.mode}).`);
+        } catch (e) {
+          return this.reply(chatId, `🛑 ${esc((e as Error).message)}`);
+        }
       case "/disarm":
         this.d.company.disarm("disarmed via Telegram");
         return this.reply(chatId, "Autotrade <b>OFF</b>. Exchange-side stops stay in place.");
@@ -221,6 +253,19 @@ export class Telegram {
       default:
         return this.reply(chatId, `Unknown command.\n\n${HELP}`);
     }
+  }
+
+  // /exam text
+  private examText(): string {
+    const ex = this.d.company.state().exam;
+    if (!ex) return "No walk-forward exam run yet. Run it from Trade → Backtest/Exam or <code>npm run exam</code>.";
+    return [
+      `<b>Walk-Forward Exam · ${esc(ex.coin)} ${esc(ex.interval)}</b>`,
+      `Verdict: ${ex.passed ? "🟢 PASS" : "🔴 FAIL (trading blocked when gate active)"}`,
+      `Bot ${ex.totalBotReturnPct.toFixed(2)}% (DD ${ex.maxBotDrawdownPct.toFixed(2)}%) vs B&H ${ex.totalBenchmarkReturnPct.toFixed(2)}% (DD ${ex.maxBenchmarkDrawdownPct.toFixed(2)}%)`,
+      `Periods passed: ${ex.periodsPassed}/${ex.periodsTotal} · trades ${ex.totalTrades} · costs $${(ex.totalFeesUsd + ex.totalFundingUsd).toFixed(3)}`,
+      ...ex.reasons.map((r) => `• ${esc(r)}`),
+    ].join("\n");
   }
 
   // /status text
@@ -238,6 +283,7 @@ export class Telegram {
       `Autotrade ${st.bot.armed ? "🟢 ARMED" : st.bot.halted ? `🔴 HALTED (${esc(st.bot.halted)})` : "⚪ OFF"}`,
       `Directive ${st.directive ? `${st.directive.mode.toUpperCase()} (${esc(st.directive.note.slice(0, 80))})` : "normal"}`,
       `CEO ${st.ceo ? `${st.ceo.regime} x${st.ceo.riskMultiplier.toFixed(2)}` : "no plan yet"} · audit ${st.audit ? `${st.audit.grade} ${st.audit.recommendation}` : "none"}`,
+      `Exam ${st.exam ? (st.exam.passed ? "🟢 PASS" : "🔴 FAIL") : "not run"} · pending approvals ${st.pendingApprovals.length}`,
       `Cycle #${st.pipeline.cycle} · ${st.pipeline.lastCycleMs} ms · open ${(snap?.positions.length ?? 0)}`,
       `AI ${ai.filter((p) => p.health === "healthy").length}/${ai.length} providers healthy`,
     ].join("\n");
@@ -291,12 +337,19 @@ export class Telegram {
     if (!c.enabled || !c.token || !c.chatIds.length || e.level === "debug") return;
     const kind = (e.data as { kind?: string } | undefined)?.kind;
     let text: string | null = null;
-    if (c.notify.trades && e.cat === "trade" && (kind === "open" || kind === "close" || e.level === "error")) text = `${kind === "open" ? "🟦" : kind === "close" ? (e.level === "success" ? "🟩" : "🟥") : "⚠️"} ${esc(e.msg)}`;
-    else if (c.notify.risk && (e.cat === "risk" || e.cat === "audit") && (e.level === "warn" || e.level === "error")) text = `🛡 ${esc(e.msg)}`;
-    else if (c.notify.ai && e.cat === "ai" && e.level === "error") text = `🤖 ${esc(e.msg)}`;
-    else if (c.notify.daily && kind === "daily") text = `📊 ${esc(e.msg)}`;
-    else if (c.notify.decisions && (kind === "ceo" || kind === "audit")) text = `🧭 ${esc(e.msg)}`;
-    else if (e.cat === "system" && e.level === "error") text = `❗ ${esc(e.msg)}`;
+    if (c.notify.trades && e.cat === "trade" && (kind === "open" || kind === "close" || kind === "approval" || e.level === "error")) {
+      text = `${kind === "open" ? "🟦" : kind === "approval" ? "✋" : kind === "close" ? (e.level === "success" ? "🟩" : "🟥") : "⚠️"} ${esc(e.msg)}`;
+    } else if (c.notify.risk && (e.cat === "risk" || e.cat === "audit") && (e.level === "warn" || e.level === "error")) {
+      text = `🛡 ${esc(e.msg)}`;
+    } else if (c.notify.ai && e.cat === "ai" && e.level === "error") {
+      text = `🤖 ${esc(e.msg)}`;
+    } else if (c.notify.daily && (kind === "daily" || kind === "night_shift")) {
+      text = `${kind === "night_shift" ? "🌙" : "📊"} ${esc(e.msg)}`;
+    } else if (c.notify.decisions && (kind === "ceo" || kind === "audit" || kind === "exam")) {
+      text = `🧭 ${esc(e.msg)}`;
+    } else if (e.cat === "system" && e.level === "error") {
+      text = `❗ ${esc(e.msg)}`;
+    }
     if (!text) return;
     const key = text.slice(0, 120);
     if ((this.recent.get(key) ?? 0) > Date.now() - 10 * 60_000) return;

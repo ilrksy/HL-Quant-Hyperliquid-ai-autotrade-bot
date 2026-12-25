@@ -33,17 +33,23 @@ export interface TradeRecord {
   size: number;
   entryPx: number;
   exitPx: number;
-  pnl: number; // net of fees
+  pnl: number; // net of fees and funding
   fees: number;
+  funding?: number; // signed funding cost charged during hold (positive = cost paid)
   rMultiple: number;
   openedAt: number;
   closedAt: number;
   entryReason: string;
   exitReason: string;
+  regime?: Regime;
+  playbook?: PlaybookId;
 }
 
-// market state classification that decides which sub-model is allowed to trade
-export type Regime = "trend" | "range" | "chop";
+// 4-state market regime classification that selects the active strategy playbook
+export type Regime = "calm" | "ranging" | "nervous" | "free_fall";
+
+// strategy playbook paired with each market regime
+export type PlaybookId = "trend_follow" | "mean_reversion" | "defensive_breakout" | "capital_preservation";
 
 // one explainable input to the score, surfaced in the dashboard tooltip
 export interface SignalFactor {
@@ -60,6 +66,11 @@ export interface Signal {
   score: number; // -1..1
   action: "long" | "short" | "flat";
   regime: Regime;
+  playbook: PlaybookId;
+  riskMultiplier: number; // playbook risk scaling (0..1)
+  stopAtrMult: number; // multiplier applied to base stopAtr
+  takeAtrMult: number; // multiplier applied to base takeAtr
+  volRatio: number; // current ATR / baseline ATR
   atr: number;
   factors: SignalFactor[];
   reason: string;

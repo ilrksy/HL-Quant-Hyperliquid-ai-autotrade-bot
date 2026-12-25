@@ -14,6 +14,7 @@ export function defaultSettings(): Settings {
     bot: {
       cycleSec: Math.min(300, Math.max(5, config.seed.cycleSec)), interval: config.seed.interval, universe: "manual",
       coins: config.seed.coins, scoutTopN: 12, minVolumeUsd: 20_000_000, maxSpreadBps: 8, maxHoldHours: 0, resumeOnRestart: false,
+      requireExamPass: false, requireApproval: false, maxPriceAgeSec: 60,
     },
     risk: { ...defaultRiskParams },
     strategy: { ...defaultStrategyParams },
@@ -23,6 +24,7 @@ export function defaultSettings(): Settings {
       deepResearch: { enabled: false, intervalMin: 240, maxTokens: 60_000 },
     },
     intel: { sentiment: true, news: true, macro: true, crossFunding: true },
+    nightShift: { enabled: true, hourUtc: 2, reportPath: "reports/improvements.md" },
     telegram: { enabled: false, token: "", chatIds: [], notify: { trades: true, risk: true, ai: true, daily: true, decisions: false } },
   };
 }
@@ -43,6 +45,13 @@ const coinName = (v: unknown) => String(v ?? "").trim();
 // deduplicated, validated coin list
 const coinList = (v: unknown, def: string[]) =>
   Array.isArray(v) ? [...new Set(v.map(coinName).filter((c) => /^[A-Za-z0-9]{1,20}$/.test(c)))].slice(0, 40) : def;
+// safe relative markdown report path without directory traversal
+const safeReportPath = (v: unknown, def: string) => {
+  if (typeof v !== "string") return def;
+  const clean = v.trim().replace(/^\/+/, "");
+  if (!clean || clean.includes("..") || !/^[A-Za-z0-9._/-]{1,120}\.md$/.test(clean)) return def;
+  return clean;
+};
 
 // turns any merged object into a complete, bounded settings document
 export function sanitize(raw: unknown): Settings {
@@ -64,6 +73,9 @@ export function sanitize(raw: unknown): Settings {
       maxSpreadBps: num(r.bot?.maxSpreadBps, 0.5, 200, d.bot.maxSpreadBps),
       maxHoldHours: num(r.bot?.maxHoldHours, 0, 720, d.bot.maxHoldHours),
       resumeOnRestart: bool(r.bot?.resumeOnRestart, d.bot.resumeOnRestart),
+      requireExamPass: bool(r.bot?.requireExamPass, d.bot.requireExamPass),
+      requireApproval: bool(r.bot?.requireApproval, d.bot.requireApproval),
+      maxPriceAgeSec: num(r.bot?.maxPriceAgeSec, 5, 600, d.bot.maxPriceAgeSec, true),
     },
     risk: {
       riskPerTradePct: num(r.risk?.riskPerTradePct, 0.001, 0.1, d.risk.riskPerTradePct),
@@ -86,6 +98,11 @@ export function sanitize(raw: unknown): Settings {
       adxTrend: num(r.strategy?.adxTrend, 5, 80, d.strategy.adxTrend),
       adxChop: num(r.strategy?.adxChop, 0, 60, d.strategy.adxChop),
       minAtrPct: num(r.strategy?.minAtrPct, 0, 0.05, d.strategy.minAtrPct),
+      nervousVolRatio: num(r.strategy?.nervousVolRatio, 1.05, 5, d.strategy.nervousVolRatio),
+      nervousAtrPct: num(r.strategy?.nervousAtrPct, 0.002, 0.2, d.strategy.nervousAtrPct),
+      freeFallDropPct: num(r.strategy?.freeFallDropPct, 0.01, 0.3, d.strategy.freeFallDropPct),
+      freeFallVolRatio: num(r.strategy?.freeFallVolRatio, 1.2, 10, d.strategy.freeFallVolRatio),
+      allowCrashShorts: bool(r.strategy?.allowCrashShorts, d.strategy.allowCrashShorts),
     },
     leverage: {
       mode: pick(r.leverage?.mode, ["auto", "fixed"] as const, d.leverage.mode),
@@ -112,6 +129,11 @@ export function sanitize(raw: unknown): Settings {
       macro: bool(r.intel?.macro, d.intel.macro),
       crossFunding: bool(r.intel?.crossFunding, d.intel.crossFunding),
     },
+    nightShift: {
+      enabled: bool(r.nightShift?.enabled, d.nightShift.enabled),
+      hourUtc: num(r.nightShift?.hourUtc, 0, 23, d.nightShift.hourUtc, true),
+      reportPath: safeReportPath(r.nightShift?.reportPath, d.nightShift.reportPath),
+    },
     telegram: {
       enabled: bool(r.telegram?.enabled, d.telegram.enabled),
       token: typeof r.telegram?.token === "string" ? r.telegram.token.trim().slice(0, 120) : d.telegram.token,
@@ -127,6 +149,32 @@ export function sanitize(raw: unknown): Settings {
       },
     },
   };
+}
+
+// plain-english summary of every active trading rule for human inspection
+export function formatPlainEnglishRules(s: Settings, mode: "paper" | "live"): string {
+  return [
+    `# HL Quant Plain-English Trading Rules (${mode.toUpperCase()} mode)`,
+    "",
+    "## Shield Emergency Brake (checked before EVERY order)",
+    `- Stop trading for the UTC day at -${(s.risk.dailyLossLimitPct * 100).toFixed(1)}% daily loss.`,
+    `- Shut everything down and flatten positions at -${(s.risk.maxDrawdownPct * 100).toFixed(1)}% drawdown from peak equity.`,
+    `- Risk at most ${(s.risk.riskPerTradePct * 100).toFixed(2)}% of equity per trade (including round-trip fees), capped at ${s.risk.maxLeverage}x leverage and ${s.risk.maxPositions} open position(s).`,
+    `- Reject any trade whose round-trip fees + slippage exceed ${s.risk.maxCostR}R of the stop distance.`,
+    `- Reject orders if price feed is older than ${s.bot.maxPriceAgeSec}s, if a duplicate order is detected, or if stop loss is missing.`,
+    `- Pause a coin for ${s.risk.cooldownMin} minutes after a losing trade.`,
+    "",
+    "## Regime Playbooks",
+    `- Calm (ADX >= ${s.strategy.adxTrend}, orderly volatility): Trend Following at 1.0x risk.`,
+    `- Ranging (ADX ${s.strategy.adxChop}-${s.strategy.adxTrend}): Mean Reversion at 0.75x risk (skip dead markets below ${(s.strategy.minAtrPct * 100).toFixed(2)}% ATR).`,
+    `- Nervous (ATR >= ${s.strategy.nervousVolRatio}x baseline or >= ${(s.strategy.nervousAtrPct * 100).toFixed(2)}%): Defensive Breakout at 0.5x risk with wider stops and strict HTF alignment.`,
+    `- Free Fall (drop >= ${(s.strategy.freeFallDropPct * 100).toFixed(1)}% from 12-bar high or ${s.strategy.freeFallVolRatio}x vol cascade): Capital Preservation — longs forbidden, open longs protected, crash shorts ${s.strategy.allowCrashShorts ? "allowed at 0.35x risk" : "disabled (stand aside)"}.`,
+    "",
+    "## Gates & Night Shift",
+    `- Walk-Forward Exam Gate: ${s.bot.requireExamPass || mode === "live" ? "REQUIRED (refuses to trade unless out-of-sample exam beats buy-and-hold with smaller drawdown)" : "Advisory in paper mode (required in live mode)"}.`,
+    `- Human Trade Approval Gate: ${s.bot.requireApproval ? "ENABLED (every audited trade waits for explicit approval)" : "Disabled (autonomous within Shield limits)"}.`,
+    `- Night Shift Review: ${s.nightShift.enabled ? `runs daily at ${String(s.nightShift.hourUtc).padStart(2, "0")}:00 UTC` : "disabled"}, writes proposals to \`${s.nightShift.reportPath}\` and NEVER applies changes automatically.`,
+  ].join("\n");
 }
 
 // recursive merge where arrays and scalars replace, used for partial updates

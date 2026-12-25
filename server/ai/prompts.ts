@@ -4,7 +4,7 @@ import type { Candidate, Proposal } from "../company/types";
 // compact factor names keep prompts short without losing meaning
 const SHORT: Record<string, string> = {
   htf_bias: "htf", ema_cross: "ema", trend_ema: "trend", rsi_momo: "rsi", volume: "vol", zscore_revert: "z",
-  rsi_revert: "rsiR", vwap_revert: "vwap", book_imbalance: "book", funding: "fund",
+  rsi_revert: "rsiR", vwap_revert: "vwap", book_imbalance: "book", funding: "fund", crash_velocity: "crash",
 };
 
 // signed number with fixed decimals
@@ -75,7 +75,7 @@ export function researchPrompt(cands: Candidate[], plan: CeoPlan | null, intel: 
     const s = c.signal;
     const x = c.intel;
     const f = s.factors.map((k) => `${SHORT[k.name] ?? k.name}${sg(k.value)}`).join(",");
-    return `#${i + 1} ${c.coin} ${c.side.toUpperCase()} q=${sg(s.score)} ${s.regime} atr=${pc(s.atr / s.price)} f[${f}] ` +
+    return `#${i + 1} ${c.coin} ${c.side.toUpperCase()} q=${sg(s.score)} ${s.regime}/${s.playbook} atr=${pc(s.atr / s.price)} f[${f}] ` +
       `24h=${sg(x.change24h, 1)}% vol=${usd(x.volumeUsd)} oi=${usd(x.oiUsd)} fund=${pc(x.funding, 4)}/h` +
       `${x.xFunding !== null ? ` xfund=${pc(x.xFunding, 4)}/h` : ""} prem=${pc(x.premium, 3)} book=${sg(x.imbalance)} ` +
       `spread=${x.spreadBps.toFixed(1)}bp news=${sg(x.news)}${x.flags.length ? ` flags=${x.flags.join("/")}` : ""}`;

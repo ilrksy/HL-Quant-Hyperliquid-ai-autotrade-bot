@@ -1,11 +1,13 @@
 import { formatSize } from "@nktkas/hyperliquid/utils";
+import { examConfigHash } from "../../core/exam";
 import { INTERVAL_MS_PURE } from "../../core/intervals";
 import { leverageFor, liquidationDistance } from "../../core/leverage";
-import { riskGate, sizePosition, trailStop } from "../../core/risk";
-import { evaluate } from "../../core/strategy";
+import { riskGate, shieldCheck, sizePosition, trailStop, utcDayIndex } from "../../core/risk";
+import { evaluate, REGIME_LABEL } from "../../core/strategy";
 import type { Side, Signal } from "../../core/types";
 import type {
-  AgentStatus, AppState, AuditReport, BossDirective, CeoPlan, DecisionView, Funnel, StageId, StageView, TradeView,
+  AgentStatus, AppState, AuditReport, BossDirective, CeoPlan, DecisionView, ExamSummary, Funnel,
+  NightShiftSummary, PendingApprovalView, Settings, StageId, StageView, TradeView,
 } from "../../shared/types";
 import type { AiGateway } from "../ai/gateway";
 import {
@@ -28,7 +30,7 @@ export const STAGES: { id: StageId; title: string; agent: string }[] = [
   { id: "quant", title: "Quant Engine", agent: "quant" },
   { id: "intel", title: "Market Intel", agent: "sentiment" },
   { id: "research", title: "AI Research", agent: "research" },
-  { id: "risk", title: "Risk Guard", agent: "guard" },
+  { id: "risk", title: "Shield Risk", agent: "guard" },
   { id: "boss", title: "Boss Approval", agent: "boss" },
   { id: "audit", title: "Pre-trade Audit", agent: "auditor" },
   { id: "execute", title: "L1 Execution", agent: "trader" },
@@ -70,6 +72,8 @@ interface Persisted {
   ceo: CeoPlan | null;
   directive: BossDirective | null;
   audit: AuditReport | null;
+  exam: ExamSummary | null;
+  nightShift: NightShiftSummary | null;
   lastCeoAt: number;
   lastAuditAt: number;
   lastDeepAt: number;
@@ -151,6 +155,9 @@ export class Company {
   private running = false;
   private memo = new Map<string, { key: string; at: number; op: Opinion }>();
   private decided = new Map<string, number>();
+  private inFlightOrders = new Set<string>();
+  private pending = new Map<string, { view: PendingApprovalView; proposal: Proposal }>();
+  private nextApprovalId = 1;
   private lastEquityAt = 0;
   private lastErrorLogAt = 0;
   private ceoBusy = false;
@@ -162,7 +169,8 @@ export class Company {
     const saved = d.store.kvGet<Partial<Persisted>>(`company.${d.broker.mode}`) ?? {};
     this.p = {
       managed: {}, peakEquity: 0, dayStartEquity: 0, day: -1, cooldown: {}, ceo: null, directive: null, audit: null,
-      lastCeoAt: 0, lastAuditAt: 0, lastDeepAt: 0, armed: false, halted: null, tradesSinceAudit: 0, lastPaperSync: 0, ...saved,
+      exam: null, nightShift: null, lastCeoAt: 0, lastAuditAt: 0, lastDeepAt: 0, armed: false, halted: null,
+      tradesSinceAudit: 0, lastPaperSync: 0, ...saved,
     };
     if (!d.settings.get().bot.resumeOnRestart) this.p.armed = false;
     this.cycleNo = d.store.lastCycleId();
@@ -218,12 +226,51 @@ export class Company {
     if (this.running && !this.busy) this.schedule(0);
   }
 
-  // arms execution; analysis always runs, orders only flow while armed
-  arm() {
+  // persists the latest walk-forward exam so the exam gate can enforce it
+  recordExam(exam: ExamSummary) {
+    this.p.exam = exam;
+    this.save();
+    this.d.bus.log(
+      exam.passed ? "success" : "warn",
+      "audit",
+      "auditor",
+      `Walk-forward exam ${exam.passed ? "PASSED" : "FAILED"} (${exam.coin} ${exam.interval}): bot ${exam.totalBotReturnPct.toFixed(2)}% vs B&H ${exam.totalBenchmarkReturnPct.toFixed(2)}% · DD ${exam.maxBotDrawdownPct.toFixed(2)}% vs ${exam.maxBenchmarkDrawdownPct.toFixed(2)}%${exam.reasons.length ? ` · ${exam.reasons[0]}` : ""}`,
+      { coin: exam.coin, data: { kind: "exam", passed: exam.passed, reasons: exam.reasons } },
+    );
+  }
+
+  // persists the latest night shift post-mortem summary (proposals are never auto-applied)
+  recordNightShift(summary: NightShiftSummary) {
+    this.p.nightShift = summary;
+    this.save();
+  }
+
+  // evaluates whether trading is allowed under the walk-forward exam gate
+  examGateStatus(): { ok: boolean; required: boolean; reason: string } {
+    const s = this.d.settings.get();
+    const required = s.bot.requireExamPass || this.d.broker.mode === "live";
+    if (!required) return { ok: true, required: false, reason: "exam gate optional in paper mode" };
+    const ex = this.p.exam;
+    if (!ex) return { ok: false, required: true, reason: "no walk-forward exam on record — run the exam before trading" };
+    if (!ex.passed) return { ok: false, required: true, reason: `walk-forward exam failed: ${ex.reasons.join("; ")}` };
+    const curHash = examConfigHash(s.strategy, s.risk);
+    if (ex.configHash !== curHash) {
+      return { ok: false, required: true, reason: "strategy or risk settings changed since last passing exam — re-run exam" };
+    }
+    return { ok: true, required: true, reason: "walk-forward exam passed" };
+  }
+
+  // arms execution; refuses when the walk-forward exam gate fails unless explicitly overridden
+  arm(opts: { force?: boolean } = {}) {
+    const gate = this.examGateStatus();
+    if (!gate.ok && !opts.force) {
+      this.d.bus.log("warn", "risk", "guard", `Refusing to arm: ${gate.reason}`);
+      throw new Error(`Refusing to arm: ${gate.reason}`);
+    }
     this.p.armed = true;
     this.p.halted = null;
     this.save();
-    this.d.bus.log("success", "system", "boss", `Autotrade ARMED (${this.d.broker.mode})`);
+    this.d.bus.log("success", "system", "boss", `Autotrade ARMED (${this.d.broker.mode})${opts.force && !gate.ok ? " [exam override]" : ""}`);
     this.runNow();
   }
 
@@ -238,6 +285,7 @@ export class Company {
   async kill(reason: string) {
     this.p.armed = false;
     this.p.halted = reason;
+    this.pending.clear();
     for (const [coin, m] of Object.entries(this.p.managed)) {
       try {
         m.exitReason = "kill switch";
@@ -248,7 +296,7 @@ export class Company {
       }
     }
     this.save();
-    this.d.bus.log("error", "risk", "guard", `KILL SWITCH: ${reason}`);
+    this.d.bus.log("error", "risk", "guard", `KILL SWITCH: ${reason.replace(/^KILL SWITCH:\s*/i, "")}`);
   }
 
   // clears risk references after a paper reset so an old peak cannot trip the kill switch
@@ -256,7 +304,103 @@ export class Company {
     this.p = { ...this.p, managed: {}, peakEquity: 0, dayStartEquity: 0, day: -1, cooldown: {}, halted: null, lastPaperSync: 0, tradesSinceAudit: 0 };
     this.decided.clear();
     this.memo.clear();
+    this.pending.clear();
+    this.inFlightOrders.clear();
     this.save();
+  }
+
+  // Shield check exposed for manual /api/order requests so EVERY order passes the emergency brake
+  shieldCheckManual(
+    req: { coin: string; side: Side; size: number; price: number; leverage: number; stopPx?: number; takePx?: number; reduceOnly?: boolean },
+    snap: AccountSnapshot,
+  ) {
+    const s = this.d.settings.get();
+    const updatedAt = this.d.market.midsUpdatedAt?.() ?? 0;
+    const priceAgeMs = updatedAt > 0 ? Math.max(0, Date.now() - updatedAt) : undefined;
+    return shieldCheck(
+      {
+        ...req,
+        priceAgeMs,
+        maxPriceAgeMs: s.bot.maxPriceAgeSec * 1000,
+        halted: this.p.halted,
+        duplicate: !req.reduceOnly && this.inFlightOrders.has(req.coin),
+        requireStop: false, // manual orders may optionally omit stopPx, though Shield still checks brake/size/leverage/staleness
+      },
+      {
+        equity: snap.equity,
+        peakEquity: Math.max(this.p.peakEquity, snap.equity),
+        dayStartEquity: this.p.dayStartEquity || snap.equity,
+        openPositions: req.reduceOnly ? 0 : Math.max(0, snap.positions.length - (snap.positions.some((p) => p.coin === req.coin) ? 1 : 0)),
+      },
+      { ...s.risk, maxPositions: Math.max(s.risk.maxPositions, 10) },
+    );
+  }
+
+  // active human-approval items (expired ones pruned automatically)
+  pendingApprovals(): PendingApprovalView[] {
+    const now = Date.now();
+    for (const [id, item] of this.pending) {
+      if (item.view.expiresAt <= now) this.pending.delete(id);
+    }
+    return [...this.pending.values()].map((x) => ({ ...x.view }));
+  }
+
+  // approves one queued trade and executes it after a fresh Shield re-verification
+  async approvePending(id: string): Promise<{ ok: boolean; filledSize: number; avgPx: number; reason?: string }> {
+    const item = this.pending.get(id);
+    if (!item || item.view.expiresAt <= Date.now()) {
+      this.pending.delete(id);
+      return { ok: false, filledSize: 0, avgPx: 0, reason: "approval request not found or expired" };
+    }
+    this.pending.delete(id);
+    const s = this.d.settings.get();
+    const res = await this.executeProposal(item.proposal, this.cycleNo, s);
+    this.save();
+    return res;
+  }
+
+  // rejects one queued trade without placing any order
+  rejectPending(id: string, reason = "rejected by user"): boolean {
+    const item = this.pending.get(id);
+    if (!item) return false;
+    this.pending.delete(id);
+    this.d.bus.log("info", "trade", "boss", `Pending ${item.view.coin} ${item.view.side} (#${id}) rejected: ${reason}`, { coin: item.view.coin });
+    return true;
+  }
+
+  // plain-english daily coordinator digest: regimes, agent actions, open trades & P&L, Shield blocks, and decision needed
+  buildDailyDigest(): string {
+    const now = Date.now();
+    const s = this.d.settings.get();
+    const snap = this.snapshot;
+    const eq = snap?.equity ?? 0;
+    const dayPnl = this.p.dayStartEquity ? eq - this.p.dayStartEquity : 0;
+    const ddPct = this.p.peakEquity > 0 ? ((this.p.peakEquity - eq) / this.p.peakEquity) * 100 : 0;
+    const regimes = Object.values(this.signals).map((g) => `${g.coin}:${REGIME_LABEL[g.regime]}(${g.playbook})`);
+    const shieldBlocks = this.d.store.events({ cat: "risk", since: now - 86_400_000, limit: 50 })
+      .concat(this.d.store.events({ cat: "audit", level: "warn+", since: now - 86_400_000, limit: 50 }));
+    const openPos = snap?.positions ?? [];
+    const pending = this.pendingApprovals();
+    const exam = this.examGateStatus();
+
+    const decisionsNeeded: string[] = [];
+    if (pending.length) decisionsNeeded.push(`Approve or reject ${pending.length} pending trade(s): ${pending.map((x) => `#${x.id} ${x.coin} ${x.side}`).join(", ")}`);
+    if (!exam.ok) decisionsNeeded.push(`Exam Gate blocked: ${exam.reason}`);
+    if (this.p.nightShift && this.p.nightShift.proposalsCount > 0) {
+      decisionsNeeded.push(`Review ${this.p.nightShift.proposalsCount} Night Shift proposal(s) in ${this.p.nightShift.reportPath}`);
+    }
+    if (this.p.halted) decisionsNeeded.push(`Bot halted (${this.p.halted}) — inspect logs before re-arming`);
+    if (!decisionsNeeded.length) decisionsNeeded.push("None — system operating within Shield limits.");
+
+    return [
+      `HL Quant Coordinator Digest (${new Date(now).toISOString().slice(0, 16)} UTC · ${this.d.broker.mode.toUpperCase()})`,
+      `Regimes: ${regimes.length ? regimes.join(", ") : "no markets scanned yet"}`,
+      `Account: equity $${eq.toFixed(2)} · today ${dayPnl >= 0 ? "+" : "-"}$${Math.abs(dayPnl).toFixed(3)} · drawdown ${ddPct.toFixed(2)}% (kill @ ${(s.risk.maxDrawdownPct * 100).toFixed(0)}%)`,
+      `Open trades (${openPos.length}): ${openPos.length ? openPos.map((p) => `${p.coin} ${p.side} ${p.size} uPnL ${p.unrealizedPnl >= 0 ? "+" : "-"}$${Math.abs(p.unrealizedPnl).toFixed(3)}`).join("; ") : "none"}`,
+      `Shield blocks (24h): ${shieldBlocks.length}${shieldBlocks.length ? ` — latest: ${shieldBlocks[0].msg.slice(0, 120)}` : ""}`,
+      `Exam status: ${this.p.exam ? `${this.p.exam.passed ? "PASS" : "FAIL"} (${this.p.exam.coin} ${this.p.exam.interval})` : "not run yet"}`,
+      `Decision needed: ${decisionsNeeded[0]}`,
+    ].join("\n");
   }
 
   // bookkeeping wrapper: timing, card status, agent status
@@ -334,6 +478,12 @@ export class Company {
       const snap = await this.d.broker.snapshot();
       this.snapshot = snap;
       this.accounting(snap);
+      // Emergency brake check on EVERY cycle, even when no new entry candidates exist
+      if (this.p.peakEquity > 0 && (this.p.peakEquity - snap.equity) / this.p.peakEquity >= s.risk.maxDrawdownPct) {
+        if (this.p.armed || Object.keys(this.p.managed).length > 0) {
+          await this.kill(`KILL SWITCH: drawdown >= ${(s.risk.maxDrawdownPct * 100).toFixed(0)}% from peak`);
+        }
+      }
       await this.monitor(snap, s, c);
       void this.d.intel.refresh(s);
       if (this.p.directive && this.p.directive.until <= Date.now()) {
@@ -372,7 +522,7 @@ export class Company {
         let cooling = 0;
         for (const sig of Object.values(sigs)) {
           if (sig.action === "flat") continue;
-          if (this.p.managed[sig.coin] || snap.positions.some((p) => p.coin === sig.coin)) continue;
+          if (this.p.managed[sig.coin] || snap.positions.some((p) => p.coin === sig.coin) || this.inFlightOrders.has(sig.coin)) continue;
           if ((this.p.cooldown[sig.coin] ?? 0) > now) { cooling++; continue; }
           if (now - (sig.time + intervalMs) > 2 * intervalMs) continue;
           if (this.decided.has(`${sig.coin}|${sig.action}|${sig.time}`)) continue;
@@ -383,12 +533,22 @@ export class Company {
         return {
           value: out.slice(0, 6),
           metric: `${out.length} candidate${out.length === 1 ? "" : "s"}`,
-          detail: top ? `${top.coin} ${top.side} score ${top.signal.score.toFixed(2)} (${top.signal.regime})`
-            : `EMA 9/21 · RSI · ADX · VWAP z${cooling ? ` · ${cooling} cooling down` : ""}${failed ? ` · ${failed} data errors` : ""}`,
+          detail: top ? `${top.coin} ${top.side} score ${top.signal.score.toFixed(2)} (${REGIME_LABEL[top.signal.regime]} · ${top.signal.playbook})`
+            : `4-regime playbooks${cooling ? ` · ${cooling} cooling down` : ""}${failed ? ` · ${failed} data errors` : ""}`,
           status: failed ? "warn" : out.length ? "ok" : "idle",
         };
       });
       f.candidates = cands.length;
+
+      // Immediately run crash protection if a newly detected free_fall affects a held bot long
+      for (const [coin, m] of Object.entries(this.p.managed)) {
+        const sig = this.signals[coin];
+        if (m.side === "long" && sig?.regime === "free_fall" && snap.positions.some((x) => x.coin === coin)) {
+          m.exitReason = "free_fall protection";
+          await this.d.broker.close(coin, "free_fall protection");
+          this.d.bus.log("warn", "risk", "monitor", `${coin} LONG closed immediately: free fall regime detected`, { coin, cycle: c });
+        }
+      }
 
       if (!this.ceoBusy && (!this.p.ceo || (this.p.armed && Date.now() - this.p.lastCeoAt >= s.ai.ceoIntervalMin * 60_000))) await this.runCeo(mkt);
       if (!this.auditBusy && this.p.armed && (Date.now() - this.p.lastAuditAt >= s.ai.auditIntervalMin * 60_000 || this.p.tradesSinceAudit >= 5)) await this.runAudit();
@@ -500,6 +660,11 @@ export class Company {
       const open = Math.max(snap.positions.length, Object.keys(this.p.managed).length);
       const slots = Math.max(0, s.risk.maxPositions - open);
       const props = await this.stage("risk", async () => {
+        const examGate = this.examGateStatus();
+        if (!examGate.ok) {
+          for (const cn of confirmed) trail(cn, { stage: "risk", outcome: "rejected", reason: `exam gate: ${examGate.reason}` });
+          return { value: [] as Proposal[], metric: "exam blocked", detail: examGate.reason, status: "warn" as AgentStatus };
+        }
         const gate = riskGate({ equity: snap.equity, peakEquity: this.p.peakEquity, dayStartEquity: this.p.dayStartEquity, openPositions: open }, s.risk);
         if (!gate.ok) {
           for (const cn of confirmed) trail(cn, { stage: "risk", outcome: "rejected", reason: gate.reason });
@@ -512,18 +677,24 @@ export class Company {
           for (const cn of confirmed) trail(cn, { stage: "risk", outcome: "rejected", reason: why });
           return { value: [] as Proposal[], metric: "halted", detail: why, status: "warn" as AgentStatus };
         }
-        const riskMult = Math.min(1, (this.p.ceo?.riskMultiplier ?? 1) * (dir?.mode === "cautious" ? 0.5 : 1));
+        const baseRiskMult = Math.min(1, (this.p.ceo?.riskMultiplier ?? 1) * (dir?.mode === "cautious" ? 0.5 : 1));
         const equity = snap.available > 0 ? Math.min(snap.equity, snap.available) : snap.equity;
         const out: Proposal[] = [];
         for (const cn of confirmed) {
           const op = opinions.get(cn.coin)!;
           const refPx = mids[cn.coin] > 0 ? mids[cn.coin] : cn.signal.price;
+          const riskMult = Math.min(1, baseRiskMult * cn.signal.riskMultiplier);
           const lev = leverageFor(cn.signal.atr / refPx, s.bot.interval, cn.market.maxLeverage, {
             mode: s.leverage.mode, fixed: s.leverage.fixed, volTargetPct: s.leverage.volTargetPct, userCap: s.risk.maxLeverage,
             perCoinCap: s.leverage.perCoin[cn.coin],
           });
           this.agents.done("leverage", "ok", `${cn.coin}: ${lev.reason}`, 0);
-          const sizing = sizePosition(equity, refPx, cn.signal.atr, cn.side, lev.cap, { ...s.risk, riskPerTradePct: s.risk.riskPerTradePct * riskMult });
+          const sizing = sizePosition(equity, refPx, cn.signal.atr, cn.side, lev.cap, {
+            ...s.risk,
+            riskPerTradePct: s.risk.riskPerTradePct * riskMult,
+            stopAtr: s.risk.stopAtr * cn.signal.stopAtrMult,
+            takeAtr: s.risk.takeAtr * cn.signal.takeAtrMult,
+          });
           const riskView = { ok: sizing.ok, reason: sizing.reason, notional: sizing.notional, leverage: sizing.leverage, stopPx: sizing.stopPx, takePx: sizing.takePx, riskUsd: sizing.riskUsd };
           if (!sizing.ok) {
             trail(cn, { stage: "risk", outcome: "rejected", reason: `risk: ${sizing.reason}`, risk: riskView });
@@ -556,7 +727,7 @@ export class Company {
         kept.forEach((p, i) => (p.id = i + 1));
         return {
           value: kept, metric: `${kept.length} sized`,
-          detail: `risk x${riskMult.toFixed(2)} · ${slots} slot${slots === 1 ? "" : "s"} · ${dir ? `directive ${dir.mode}` : "directive normal"}`,
+          detail: `risk x${baseRiskMult.toFixed(2)} · ${slots} slot${slots === 1 ? "" : "s"} · ${dir ? `directive ${dir.mode}` : "directive normal"}`,
           status: (kept.length ? "ok" : "warn") as AgentStatus,
         };
       });
@@ -622,8 +793,12 @@ export class Company {
           if (!ok) return;
           if (v.size < 1) {
             const equity = snap.available > 0 ? Math.min(snap.equity, snap.available) : snap.equity;
-            const scaled = sizePosition(equity, p.refPx, p.cand.signal.atr, p.cand.side, p.leverage.cap,
-              { ...s.risk, riskPerTradePct: s.risk.riskPerTradePct * p.riskMult * v.size });
+            const scaled = sizePosition(equity, p.refPx, p.cand.signal.atr, p.cand.side, p.leverage.cap, {
+              ...s.risk,
+              riskPerTradePct: s.risk.riskPerTradePct * p.riskMult * v.size,
+              stopAtr: s.risk.stopAtr * p.cand.signal.stopAtrMult,
+              takeAtr: s.risk.takeAtr * p.cand.signal.takeAtrMult,
+            });
             if (!scaled.ok) {
               trail(p.cand, { outcome: "rejected", reason: `boss size x${v.size} not tradable: ${scaled.reason}` });
               return;
@@ -652,7 +827,7 @@ export class Company {
           if (issues.length) this.d.bus.log("warn", "audit", "auditor", `${p.cand.coin} blocked: ${issues.join("; ")}`, { coin: p.cand.coin, cycle: c });
           else out.push(p);
         }
-        return { value: out, metric: `${out.length}/${approved.length} passed`, detail: "side, R:R, liquidation, caps, drift, freshness", status: (out.length ? "ok" : "warn") as AgentStatus };
+        return { value: out, metric: `${out.length}/${approved.length} passed`, detail: "Shield, side, R:R, liquidation, caps, drift, freshness", status: (out.length ? "ok" : "warn") as AgentStatus };
       });
       f.passedAudit = audited.length;
       if (!audited.length) {
@@ -661,37 +836,46 @@ export class Company {
       }
 
       f.executed = await this.stage("execute", async () => {
+        if (s.bot.requireApproval) {
+          let queued = 0;
+          const now = Date.now();
+          for (const p of audited) {
+            const cn = p.cand;
+            const id = String(this.nextApprovalId++);
+            const view: PendingApprovalView = {
+              id,
+              createdAt: now,
+              expiresAt: now + 15 * 60_000,
+              coin: cn.coin,
+              side: cn.side,
+              regime: cn.signal.regime,
+              playbook: cn.signal.playbook,
+              size: p.size,
+              refPx: p.refPx,
+              notional: p.size * p.refPx,
+              leverage: p.sizing.leverage,
+              stopPx: p.sizing.stopPx,
+              takePx: p.sizing.takePx,
+              riskUsd: p.sizing.riskUsd,
+              reason: p.opinion.thesis || cn.signal.reason,
+              confidence: p.opinion.confidence,
+            };
+            this.pending.set(id, { view, proposal: p });
+            queued++;
+            trail(cn, { stage: "execute", outcome: "advisory", reason: `awaiting human approval (#${id})` });
+            this.d.bus.log("warn", "trade", "boss",
+              `APPROVAL NEEDED #${id}: ${cn.side.toUpperCase()} ${cn.coin} ${p.size} @ ${fp(p.refPx)} (${REGIME_LABEL[cn.signal.regime]}/${cn.signal.playbook}) · SL ${fp(p.sizing.stopPx)} · TP ${fp(p.sizing.takePx)} — send /approve ${id} or /reject ${id}`,
+              { coin: cn.coin, cycle: c, data: { kind: "approval", ...view } });
+          }
+          return { value: 0, metric: `${queued} awaiting approval`, detail: "human-in-the-loop gate enabled", status: "warn" as AgentStatus };
+        }
         let n = 0;
         for (const p of audited) {
-          const cn = p.cand;
-          try {
-            const res = await this.d.broker.open({
-              coin: cn.coin, side: cn.side, size: p.size, leverage: p.sizing.leverage, stopPx: p.sizing.stopPx, takePx: p.sizing.takePx,
-              reason: `[bot] ${p.opinion.source}: ${p.opinion.thesis}`.slice(0, 220),
-            });
-            if (res.filledSize <= 0) {
-              trail(cn, { stage: "execute", outcome: "error", reason: `entry not filled (${res.status})` });
-              this.d.bus.log("warn", "trade", "trader", `${cn.coin} entry not filled (${res.status})`, { coin: cn.coin, cycle: c });
-              continue;
-            }
-            n++;
-            this.p.managed[cn.coin] = {
-              side: cn.side, entryPx: res.avgPx, initialStopPx: p.sizing.stopPx, stopPx: p.sizing.stopPx, takePx: p.sizing.takePx,
-              openedAt: Date.now(), leverage: p.sizing.leverage, size: res.filledSize, reason: `${p.opinion.source}: ${p.opinion.thesis}`,
-            };
-            trail(cn, { stage: "execute", outcome: "executed", reason: `filled ${res.filledSize} @ ${fp(res.avgPx)}` });
-            this.d.bus.log("success", "trade", "trader",
-              `OPEN ${cn.side.toUpperCase()} ${cn.coin} ${res.filledSize} @ ${fp(res.avgPx)} · ${p.sizing.leverage}x · SL ${fp(p.sizing.stopPx)} · TP ${fp(p.sizing.takePx)} · risk $${p.sizing.riskUsd.toFixed(3)}`,
-              { coin: cn.coin, cycle: c, data: { kind: "open", side: cn.side, size: res.filledSize, price: res.avgPx, leverage: p.sizing.leverage, stopPx: p.sizing.stopPx, takePx: p.sizing.takePx, thesis: p.opinion.thesis, source: p.opinion.source } });
-            const slip = Math.abs(res.avgPx - p.refPx) / p.refPx;
-            if (slip > 0.003) this.d.bus.log("warn", "audit", "auditor", `post-trade: ${cn.coin} filled ${(slip * 100).toFixed(2)}% away from the approved price`, { coin: cn.coin, cycle: c });
-          } catch (e) {
-            trail(cn, { stage: "execute", outcome: "error", reason: (e as Error).message });
-            this.d.bus.log("error", "trade", "trader", `${cn.coin} order failed: ${(e as Error).message}`, { coin: cn.coin, cycle: c });
-          }
+          const res = await this.executeProposal(p, c, s, trail);
+          if (res.ok) n++;
         }
         this.save();
-        return { value: n, metric: n ? `${n} filled` : "no fills", detail: this.d.broker.mode === "live" ? "Hyperliquid L1 · IOC + reduce-only TP/SL" : "paper fills · HL fees + slippage", status: (n ? "ok" : "warn") as AgentStatus };
+        return { value: n, metric: n ? `${n} filled` : "no fills", detail: this.d.broker.mode === "live" ? "Hyperliquid L1 · Shield + IOC + reduce-only TP/SL" : "paper fills · Shield + HL fees + slippage", status: (n ? "ok" : "warn") as AgentStatus };
       });
     } catch (e) {
       cycleError = (e as Error).message;
@@ -709,7 +893,8 @@ export class Company {
         for (const t of trails.values()) {
           const dv = this.d.store.addDecision({
             ts: Date.now(), cycle: c, coin: t.cand.coin, side: t.cand.side, score: t.cand.signal.score, regime: t.cand.signal.regime,
-            stage: t.stage, outcome: t.outcome, reason: t.reason, research: t.research, risk: t.risk, boss: t.boss, audit: t.audit,
+            playbook: t.cand.signal.playbook, stage: t.stage, outcome: t.outcome, reason: t.reason, research: t.research,
+            risk: t.risk, boss: t.boss, audit: t.audit,
           });
           this.recent.unshift(dv);
           this.decided.set(`${t.cand.coin}|${t.cand.side}|${t.cand.signal.time}`, Date.now());
@@ -730,14 +915,97 @@ export class Company {
     }
   }
 
+  // Shield-verified execution shared by autonomous execution and human-approved trades
+  private async executeProposal(
+    p: Proposal,
+    c: number,
+    s: Settings,
+    trail?: (cn: Candidate, patch: Partial<Trail>) => void,
+  ): Promise<{ ok: boolean; filledSize: number; avgPx: number; reason?: string }> {
+    const cn = p.cand;
+    if (this.inFlightOrders.has(cn.coin)) {
+      const reason = `Shield blocked: duplicate in-flight order for ${cn.coin}`;
+      trail?.(cn, { stage: "execute", outcome: "rejected", reason });
+      this.d.bus.log("warn", "risk", "guard", reason, { coin: cn.coin, cycle: c });
+      return { ok: false, filledSize: 0, avgPx: 0, reason };
+    }
+    this.inFlightOrders.add(cn.coin);
+    try {
+      const [liveMids, liveSnap] = await Promise.all([this.d.market.mids(), this.d.broker.snapshot()]);
+      const liveMid = liveMids[cn.coin];
+      const updatedAt = this.d.market.midsUpdatedAt?.() ?? 0;
+      const priceAgeMs = updatedAt > 0 ? Math.max(0, Date.now() - updatedAt) : undefined;
+      const openNow = Math.max(liveSnap.positions.length, Object.keys(this.p.managed).length);
+      const duplicate = liveSnap.positions.some((x) => x.coin === cn.coin) || !!this.p.managed[cn.coin];
+
+      const shield = shieldCheck(
+        {
+          coin: cn.coin, side: cn.side, size: p.size, price: liveMid,
+          stopPx: p.sizing.stopPx, takePx: p.sizing.takePx, leverage: p.sizing.leverage,
+          priceAgeMs, maxPriceAgeMs: s.bot.maxPriceAgeSec * 1000,
+          duplicate, halted: this.p.halted, requireStop: true,
+        },
+        { equity: liveSnap.equity, peakEquity: this.p.peakEquity, dayStartEquity: this.p.dayStartEquity, openPositions: openNow },
+        s.risk,
+      );
+      if (!shield.ok) {
+        const reason = `Shield blocked: ${shield.reasons.join("; ")}`;
+        trail?.(cn, { stage: "execute", outcome: "rejected", reason });
+        this.d.bus.log("warn", "risk", "guard", `${cn.coin} ${reason}`, { coin: cn.coin, cycle: c });
+        if (shield.killSwitch) await this.kill(shield.reasons[0]);
+        return { ok: false, filledSize: 0, avgPx: 0, reason };
+      }
+
+      const res = await this.d.broker.open({
+        coin: cn.coin, side: cn.side, size: p.size, leverage: p.sizing.leverage, stopPx: p.sizing.stopPx, takePx: p.sizing.takePx,
+        reason: `[bot] ${p.opinion.source}: ${p.opinion.thesis}`.slice(0, 220),
+      });
+      if (res.filledSize <= 0) {
+        trail?.(cn, { stage: "execute", outcome: "error", reason: `entry not filled (${res.status})` });
+        this.d.bus.log("warn", "trade", "trader", `${cn.coin} entry not filled (${res.status})`, { coin: cn.coin, cycle: c });
+        return { ok: false, filledSize: 0, avgPx: 0, reason: `entry not filled (${res.status})` };
+      }
+      const isPartial = res.filledSize < p.size * 0.999;
+      this.p.managed[cn.coin] = {
+        side: cn.side, entryPx: res.avgPx, initialStopPx: p.sizing.stopPx, stopPx: p.sizing.stopPx, takePx: p.sizing.takePx,
+        openedAt: Date.now(), leverage: p.sizing.leverage, size: res.filledSize, reason: `${p.opinion.source}: ${p.opinion.thesis}`,
+      };
+      if (isPartial) {
+        // Ensure stop-loss matches the actual partial fill size rather than the original order size
+        await this.d.broker.setStop(cn.coin, p.sizing.stopPx).catch(() => undefined);
+        this.d.bus.log("warn", "audit", "auditor",
+          `partial fill on ${cn.coin}: filled ${res.filledSize} of ${p.size} (${((res.filledSize / p.size) * 100).toFixed(0)}%) — stop synced to filled size`,
+          { coin: cn.coin, cycle: c });
+      }
+      trail?.(cn, { stage: "execute", outcome: "executed", reason: `${isPartial ? "partial " : ""}filled ${res.filledSize} @ ${fp(res.avgPx)}` });
+      this.d.bus.log("success", "trade", "trader",
+        `OPEN ${cn.side.toUpperCase()} ${cn.coin} ${res.filledSize} @ ${fp(res.avgPx)} · ${p.sizing.leverage}x · SL ${fp(p.sizing.stopPx)} · TP ${fp(p.sizing.takePx)} · risk $${p.sizing.riskUsd.toFixed(3)}`,
+        { coin: cn.coin, cycle: c, data: { kind: "open", side: cn.side, size: res.filledSize, price: res.avgPx, leverage: p.sizing.leverage, stopPx: p.sizing.stopPx, takePx: p.sizing.takePx, thesis: p.opinion.thesis, source: p.opinion.source, partial: isPartial } });
+      const slip = Math.abs(res.avgPx - p.refPx) / p.refPx;
+      if (slip > 0.003) this.d.bus.log("warn", "audit", "auditor", `post-trade: ${cn.coin} filled ${(slip * 100).toFixed(2)}% away from the approved price`, { coin: cn.coin, cycle: c });
+      return { ok: true, filledSize: res.filledSize, avgPx: res.avgPx };
+    } catch (e) {
+      const msg = (e as Error).message;
+      trail?.(cn, { stage: "execute", outcome: "error", reason: msg });
+      this.d.bus.log("error", "trade", "trader", `${cn.coin} order failed: ${msg}`, { coin: cn.coin, cycle: c });
+      return { ok: false, filledSize: 0, avgPx: 0, reason: msg };
+    } finally {
+      this.inFlightOrders.delete(cn.coin);
+    }
+  }
+
   // deterministic last line of defence before any order is sent
   private preTradeAudit(p: Proposal, mid: number | undefined, snap: AccountSnapshot, s: ReturnType<SettingsStore["get"]>): string[] {
     const sig = p.cand.signal;
     const price = p.refPx;
     const dir = p.cand.side === "long" ? 1 : -1;
     const issues: string[] = [];
-    if (!mid) issues.push("no live price");
+    if (!mid || !Number.isFinite(mid) || mid <= 0) issues.push("no live price");
     else if (Math.abs(mid - price) > 0.5 * sig.atr) issues.push(`price moved ${(Math.abs(mid - price) / sig.atr).toFixed(2)} ATR during approval`);
+    const updatedAt = this.d.market.midsUpdatedAt?.() ?? 0;
+    if (updatedAt > 0 && Date.now() - updatedAt > s.bot.maxPriceAgeSec * 1000) {
+      issues.push(`stale price feed (${Math.round((Date.now() - updatedAt) / 1000)}s old)`);
+    }
     if (Math.abs(price - sig.price) > 1.2 * sig.atr) issues.push(`price ${(Math.abs(price - sig.price) / sig.atr).toFixed(2)} ATR away from the signal bar close`);
     if ((p.sizing.stopPx - price) * dir >= 0) issues.push("stop on wrong side");
     if ((p.sizing.takePx - price) * dir <= 0) issues.push("target on wrong side");
@@ -751,13 +1019,13 @@ export class Company {
     if (p.opinion.decision !== p.cand.side) issues.push("research and quant disagree on direction");
     const riskUsd = p.size * (Math.abs(price - p.sizing.stopPx) + price * s.risk.takerFee * 2);
     if (riskUsd > snap.equity * s.risk.riskPerTradePct * 1.5 + 1e-9) issues.push(`risk $${riskUsd.toFixed(3)} above 1.5x budget`);
-    if (snap.positions.some((x) => x.coin === p.cand.coin) || this.p.managed[p.cand.coin]) issues.push("position already open");
+    if (snap.positions.some((x) => x.coin === p.cand.coin) || this.p.managed[p.cand.coin] || this.inFlightOrders.has(p.cand.coin)) issues.push("position already open");
     const iv = INTERVAL_MS_PURE[s.bot.interval];
     if (Date.now() - (sig.time + iv) > 2 * iv) issues.push("signal is stale");
     return issues;
   }
 
-  // trailing stops, reversal and time exits, protection checks and close detection for bot positions
+  // trailing stops, missed-stop failsafe, free-fall guard, reversal and time exits for bot positions
   private async monitor(snap: AccountSnapshot, s: ReturnType<SettingsStore["get"]>, c: number) {
     await this.stage("monitor", async () => {
       const lines: string[] = [];
@@ -768,6 +1036,21 @@ export class Company {
           this.onClosed(coin, m, snap, s, c);
           continue;
         }
+        // Missed-stop failsafe: if price already breached our stop while the exchange stop was missing/skipped, market-close now
+        const stopBreached = m.side === "long" ? pos.markPx <= m.stopPx : pos.markPx >= m.stopPx;
+        if (stopBreached) {
+          m.exitReason = "missed stop failsafe";
+          this.d.bus.log("error", "audit", "auditor", `${coin}: mark ${fp(pos.markPx)} breached stop ${fp(m.stopPx)} — executing emergency market close`, { coin, cycle: c });
+          await this.d.broker.close(coin, "missed stop failsafe");
+          continue;
+        }
+        // Missing stop repair in BOTH live and paper modes
+        const missingLiveStop = this.d.broker.mode === "live" && !snap.orders.some((o) => o.coin === coin && o.reduceOnly && /stop/i.test(o.type));
+        const missingPosStop = pos.stopPx === null || pos.stopPx === undefined;
+        if (missingLiveStop || missingPosStop) {
+          this.d.bus.log("warn", "audit", "auditor", `${coin}: missing stop detected, re-placing at ${fp(m.stopPx)}`, { coin, cycle: c });
+          await this.d.broker.setStop(coin, m.stopPx);
+        }
         const sig = this.signals[coin];
         const atr = sig?.atr || Math.abs(m.entryPx - m.initialStopPx) / s.risk.stopAtr;
         const next = trailStop(m.side, m.entryPx, m.initialStopPx, m.stopPx, pos.markPx, atr, s.risk);
@@ -776,11 +1059,13 @@ export class Company {
           this.d.bus.log("info", "trade", "monitor", `${coin} stop ${fp(m.stopPx)} → ${fp(next)}`, { coin, cycle: c });
           m.stopPx = next;
         }
-        if (this.d.broker.mode === "live" && !snap.orders.some((o) => o.coin === coin && o.reduceOnly && /stop/i.test(o.type))) {
-          this.d.bus.log("warn", "audit", "auditor", `${coin}: no exchange-side stop found, re-placing at ${fp(m.stopPx)}`, { coin, cycle: c });
-          await this.d.broker.setStop(coin, m.stopPx);
-        }
         const fresh = !!sig && Date.now() - (sig.time + iv) < 2 * iv;
+        if (m.side === "long" && fresh && sig.regime === "free_fall") {
+          m.exitReason = "free_fall protection";
+          await this.d.broker.close(coin, "free_fall protection");
+          this.d.bus.log("warn", "risk", "monitor", `${coin} LONG closed on free fall regime`, { coin, cycle: c });
+          continue;
+        }
         if (this.p.armed && fresh && sig.action !== "flat" && sig.action !== m.side) {
           m.exitReason = "signal reversal";
           await this.d.broker.close(coin, "signal reversal");
@@ -843,7 +1128,7 @@ export class Company {
   // peak and day references for the circuit breakers, equity samples and paper journal sync
   private accounting(snap: AccountSnapshot) {
     const now = Date.now();
-    const day = Math.floor(now / 86_400_000);
+    const day = utcDayIndex(now);
     if (day !== this.p.day) {
       if (this.p.day >= 0 && this.p.dayStartEquity > 0) {
         const pnl = snap.equity - this.p.dayStartEquity;
@@ -1058,7 +1343,7 @@ export class Company {
   }
 
   // company slice of the dashboard state
-  state(): Pick<AppState, "bot" | "pipeline" | "agents" | "ceo" | "directive" | "audit" | "signals" | "decisions" | "universe"> {
+  state(): Pick<AppState, "bot" | "pipeline" | "agents" | "ceo" | "directive" | "audit" | "exam" | "pendingApprovals" | "nightShift" | "signals" | "decisions" | "universe"> {
     const s = this.d.settings.get();
     if (!s.ai.deepResearch.enabled) this.agents.set("deep", "off", "disabled in settings");
     return {
@@ -1068,8 +1353,9 @@ export class Company {
         lastCycleMs: this.lastCycleMs, nextCycleAt: this.nextCycleAt, stages: STAGES.map((x) => this.stages[x.id]), funnel: this.funnel,
         lastError: this.lastError,
       },
-      agents: this.agents.list(), ceo: this.p.ceo, directive: this.activeDirective(), audit: this.p.audit, signals: this.signals,
-      decisions: this.recent.slice(0, 40), universe: this.universe,
+      agents: this.agents.list(), ceo: this.p.ceo, directive: this.activeDirective(), audit: this.p.audit,
+      exam: this.p.exam, pendingApprovals: this.pendingApprovals(), nightShift: this.p.nightShift,
+      signals: this.signals, decisions: this.recent.slice(0, 40), universe: this.universe,
     };
   }
 }

@@ -36,6 +36,7 @@ export const INTERVAL_MS = INTERVAL_MS_PURE;
 export interface MarketData {
   snapshot(): Promise<Map<string, MarketInfo>>;
   mids(): Promise<Record<string, number>>;
+  midsUpdatedAt?(): number;
   candles(coin: string, interval: string, bars: number): Promise<Candle[]>;
   book(coin: string): Promise<{ imbalance: number; spreadBps: number }>;
   crossFunding(): Promise<Map<string, number>>;
@@ -97,9 +98,13 @@ export async function asset(coin: string): Promise<MarketInfo> {
   return map.get(name)!;
 }
 
+// timestamp of the latest successful live mid fetch
+let lastMidsAt = 0;
+
 // all mid prices in one cheap call, drives paper fills and marketable limits
 export async function mids(): Promise<Record<string, number>> {
   const m = await info.allMids();
+  lastMidsAt = Date.now();
   return Object.fromEntries(Object.entries(m).map(([k, v]) => [k, Number(v)]));
 }
 
@@ -200,6 +205,7 @@ const liveCandles = new CandleCache();
 export const liveMarket: MarketData = {
   snapshot: () => marketSnapshot(),
   mids,
+  midsUpdatedAt: () => lastMidsAt,
   candles: (coin, interval, bars) => liveCandles.get(coin, interval, bars),
   book,
   crossFunding: () => crossFunding(),

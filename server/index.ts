@@ -5,7 +5,8 @@ import { networkInterfaces } from "node:os";
 import { extname, join, normalize, sep } from "node:path";
 import { formatSize } from "@nktkas/hyperliquid/utils";
 import { backtest } from "../core/backtest";
-import type { Side } from "../core/types";
+import { runWalkForwardExam } from "../core/exam";
+import type { Candle, Side } from "../core/types";
 import type { AiRole, AppState, ChainLink, DeepPartial, EventView, Settings } from "../shared/types";
 import { AiGateway } from "./ai/gateway";
 import { PRESETS } from "./ai/presets";
@@ -17,9 +18,10 @@ import { config } from "./config";
 import { Intel } from "./intel";
 import { LiveBroker } from "./live";
 import { asset, candleHistory, INTERVAL_MS, liveMarket, mids } from "./market";
+import { readNightShiftReport, runNightShift, startNightShiftScheduler } from "./night-shift";
 import { PaperBroker } from "./paper";
 import { portfolioStats, toCsv } from "./portfolio";
-import { SettingsStore } from "./settings";
+import { formatPlainEnglishRules, SettingsStore } from "./settings";
 import { Store } from "./store";
 import { Telegram } from "./telegram";
 
@@ -121,9 +123,13 @@ on("GET", "/api/connection", async () => ({
 
 // ---- company control ---------------------------------------------------------------------------------------------
 on("POST", "/api/bot/arm", async (req) => {
-  const b = await body<{ confirm?: boolean }>(req);
+  const b = await body<{ confirm?: boolean; force?: boolean }>(req);
   if (broker.mode === "live" && b.confirm !== true) throw new HttpError(400, "live mode requires confirm: true");
-  company.arm();
+  try {
+    company.arm({ force: b.force === true });
+  } catch (e) {
+    throw new HttpError(400, (e as Error).message);
+  }
   return { ok: true };
 });
 on("POST", "/api/bot/disarm", async () => (company.disarm(), { ok: true }));
@@ -132,6 +138,41 @@ on("POST", "/api/bot/cycle", async () => (company.runNow(), { ok: true }));
 on("POST", "/api/ceo/run", async () => company.runCeo());
 on("POST", "/api/audit/run", async () => company.runAudit());
 on("POST", "/api/deep/run", async () => (void company.runDeepResearch(), { ok: true, started: true }));
+on("GET", "/api/rules", async () => ({ markdown: formatPlainEnglishRules(settings.get(), broker.mode) }));
+on("GET", "/api/digest", async () => ({ text: company.buildDailyDigest() }));
+on("POST", "/api/approvals/:id/approve", async (_r, _u, [id]) => {
+  const r = await company.approvePending(decodeURIComponent(id));
+  if (!r.ok) throw new HttpError(400, r.reason ?? "approval failed");
+  await refreshAccount();
+  return r;
+});
+on("POST", "/api/approvals/:id/reject", async (req, _u, [id]) => {
+  const b = await body<{ reason?: string }>(req);
+  const ok = company.rejectPending(decodeURIComponent(id), b.reason);
+  if (!ok) throw new HttpError(404, "pending approval not found");
+  return { ok: true };
+});
+
+// runs Night Shift using real logged trades and best-effort exchange candles without applying any changes
+async function executeNightShift() {
+  const s = settings.get();
+  const candlesByCoin: Record<string, Candle[]> = {};
+  const coin = s.bot.coins[0] ?? "BTC";
+  try {
+    const a = await asset(coin);
+    const bars = Math.min(4000, Math.ceil((14 * 86_400_000) / INTERVAL_MS[s.bot.interval]) + 250);
+    candlesByCoin[a.name] = await candleHistory(a.name, s.bot.interval, bars);
+  } catch {
+    // Offline or exchange unreachable: review trades honestly without invented backtest numbers
+  }
+  return runNightShift({ store, settings, mode: broker.mode, candlesByCoin, bus, company });
+}
+
+on("POST", "/api/night-shift/run", async () => executeNightShift());
+on("GET", "/api/night-shift/report", async () => {
+  const reportPath = settings.get().nightShift.reportPath;
+  return { reportPath, markdown: readNightShiftReport(reportPath), summary: company.state().nightShift };
+});
 
 // ---- settings ----------------------------------------------------------------------------------------------------
 on("GET", "/api/settings", async () => settings.masked());
@@ -242,10 +283,20 @@ on("POST", "/api/order", async (req) => {
   const size = Number(formatSize(b.size ? num(b.size, "size") : num(b.sizeUsd, "sizeUsd") / px, a.szDecimals));
   if (!(size > 0)) throw new HttpError(400, `size rounds to zero (${a.szDecimals} decimals)`);
   const leverage = Math.min(a.maxLeverage, Math.max(1, Math.round(Number(b.leverage ?? 1))));
+  const stopPx = b.stopPx ? num(b.stopPx, "stopPx") : undefined;
+  const takePx = b.takePx ? num(b.takePx, "takePx") : undefined;
   if (size * px < 10 && !b.reduceOnly) throw new HttpError(400, "Hyperliquid minimum order value is $10");
+  // Shield runs before EVERY order, including manual entries
+  const snap = await broker.snapshot();
+  const shield = company.shieldCheckManual({ coin: a.name, side, size, price: px, leverage, stopPx, takePx, reduceOnly: !!b.reduceOnly }, snap);
+  if (!shield.ok) {
+    bus.log("warn", "risk", "guard", `Shield blocked manual ${side} ${a.name}: ${shield.reasons.join("; ")}`, { coin: a.name });
+    if (shield.killSwitch) await company.kill(shield.reasons[0]);
+    throw new HttpError(400, `Shield blocked order: ${shield.reasons.join("; ")}`);
+  }
   const res = await broker.open({
     coin: a.name, side, size, leverage, limitPx: b.limitPx ? px : undefined, reduceOnly: !!b.reduceOnly,
-    stopPx: b.stopPx ? num(b.stopPx, "stopPx") : undefined, takePx: b.takePx ? num(b.takePx, "takePx") : undefined, reason: "manual",
+    stopPx, takePx, reason: "manual",
   });
   bus.log("success", "trade", "manual", `Manual ${side} ${a.name} ${size} ${b.limitPx ? `limit ${px}` : "market"} → ${res.status}`, { coin: a.name });
   await refreshAccount();
@@ -285,6 +336,24 @@ on("GET", "/api/backtest", async (_r, u) => {
   const data = await candleHistory(a.name, interval, bars);
   const r = backtest(a.name, data, { equity, coinMaxLeverage: Math.min(a.maxLeverage, s.risk.maxLeverage), risk: s.risk, strategy: s.strategy });
   return { ...r, interval, days, from: data[0]?.t, to: data[data.length - 1]?.t };
+});
+on("GET", "/api/exam", async (_r, u) => {
+  const s = settings.get();
+  const interval = u.searchParams.get("interval") ?? s.bot.interval;
+  if (!["1m", "5m", "15m"].includes(interval)) throw new HttpError(400, "interval must be 1m, 5m or 15m");
+  const days = Math.min(60, Math.max(3, Number(u.searchParams.get("days") ?? 30)));
+  const equity = Math.max(10, Number(u.searchParams.get("equity") ?? Math.max(100, config.paperEquity)));
+  const folds = Math.min(8, Math.max(2, Number(u.searchParams.get("folds") ?? 4)));
+  const strictEveryPeriod = u.searchParams.get("strict") === "true";
+  const a = await asset(u.searchParams.get("coin") ?? "BTC");
+  const bars = Math.min(20_000, Math.ceil((days * 86_400_000) / INTERVAL_MS[interval]) + 250);
+  const data = await candleHistory(a.name, interval, bars);
+  const res = runWalkForwardExam(a.name, data, {
+    interval, folds, equity, coinMaxLeverage: Math.min(a.maxLeverage, s.risk.maxLeverage),
+    risk: s.risk, strategy: s.strategy, strictEveryPeriod,
+  });
+  company.recordExam(res);
+  return res;
 });
 
 // ---- telegram ----------------------------------------------------------------------------------------------------
@@ -427,6 +496,8 @@ const server = createServer(async (req, res) => {
   }
 });
 
+let nightShiftTimer: { stop: () => void } | null = null;
+
 // starts everything and prints how devices connect
 server.listen(config.port, config.host, () => {
   const url = `http://${config.host === "0.0.0.0" ? "localhost" : config.host}:${config.port}`;
@@ -437,6 +508,9 @@ server.listen(config.port, config.host, () => {
   bus.log("info", "system", "boss", `Server v${config.version} started (${config.mode}${config.testnet ? ", testnet" : ""})`);
   company.start();
   telegram.start();
+  nightShiftTimer = startNightShiftScheduler(settings, async () => {
+    await executeNightShift();
+  });
 });
 
 // daily retention so history cannot grow without bound; a failed prune must not take the daemon down
@@ -461,6 +535,7 @@ process.on("unhandledRejection", (reason) => {
 // clean shutdown keeps sqlite consistent and stops polling loops
 function shutdown(sig: string) {
   console.log(`[hl-quant] ${sig}, shutting down`);
+  nightShiftTimer?.stop();
   company.shutdown();
   telegram.stop();
   for (const c of clients) c.end();

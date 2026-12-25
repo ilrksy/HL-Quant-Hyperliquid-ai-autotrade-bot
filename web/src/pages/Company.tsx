@@ -20,12 +20,21 @@ const DEPTS: [AgentView["dept"], string][] = [["executive", "Executive"], ["audi
 // colour class per decision outcome
 const OUTCOME: Record<DecisionView["outcome"], string> = { executed: "ok", rejected: "bad", skipped: "mut", advisory: "info", error: "warn" };
 
+// badge tone and display label for each of the 4 market regimes
+const REGIME_META = {
+  calm: { cls: "ok", label: "calm" },
+  ranging: { cls: "mut", label: "ranging" },
+  nervous: { cls: "warn", label: "nervous" },
+  free_fall: { cls: "bad", label: "free fall" },
+} as const;
+
 // command center for the ai trading company
 export function Company({ s }: { s: AppState }) {
   useTick();
   const { busy, run } = useAction();
   const p = s.pipeline;
   const [detail, setDetail] = useState<DecisionView | null>(null);
+  const [docModal, setDocModal] = useState<{ title: string; body: string } | null>(null);
   const live = s.mode === "live";
 
   const arm = () => {
@@ -41,7 +50,9 @@ export function Company({ s }: { s: AppState }) {
         {p.active ? <span className="badge ok">active 24/7 daemon</span> : <span className="badge bad">stopped</span>}
         {s.bot.armed ? <span className="badge acc">autotrade armed</span> : s.bot.halted ? <span className="badge bad" title={s.bot.halted}>halted</span> : <span className="badge mut">analysis only</span>}
         <span className="badge mut">AI {s.ai.mode}</span>
+        {s.exam && <span className={`badge ${s.exam.passed ? "ok" : "bad"}`}>exam {s.exam.passed ? "pass" : "fail"}</span>}
         <div className="row right wrap">
+          <button className="btn" disabled={!!busy} onClick={() => run("digest", () => api.digest()).then((r) => r && setDocModal({ title: "Coordinator Daily Digest", body: r.text }))}>Digest</button>
           <button className="btn" disabled={!!busy} onClick={() => run("cycle", () => api.cycle()).then(refreshNow)}><Icon name="play" />Run cycle</button>
           {s.bot.armed
             ? <button className="btn" disabled={!!busy} onClick={() => run("disarm", () => api.disarm(), "Autotrade off").then(refreshNow)}><Icon name="stop" />Disarm</button>
@@ -53,6 +64,26 @@ export function Company({ s }: { s: AppState }) {
       {s.bot.halted && <div className="msg err">Halted: {s.bot.halted}. Review the audit and history, then arm again when ready.</div>}
       {s.directive && <div className={`msg ${s.directive.mode === "halt" ? "err" : "warn"}`}>Boss directive <b>{s.directive.mode.toUpperCase()}</b> until {time(s.directive.until)} — {s.directive.note || "no note"} <span className="dim">({s.directive.source})</span></div>}
       {p.lastError && <div className="msg err">Last cycle failed: {p.lastError}</div>}
+
+      {s.pendingApprovals.length > 0 && (
+        <Panel title={`Pending human approvals (${s.pendingApprovals.length})`} hl>
+          <div className="col gap-8">
+            {s.pendingApprovals.map((a) => (
+              <div key={a.id} className="row wrap" style={{ justifyContent: "space-between", alignItems: "center" }}>
+                <div className="small">
+                  <b>#{a.id} {a.side.toUpperCase()} {a.coin}</b> · {a.size} @ {px(a.refPx)} ({a.leverage}x) · SL {px(a.stopPx)} · TP {px(a.takePx)} · risk ${a.riskUsd.toFixed(3)}{" "}
+                  <span className={`badge ${REGIME_META[a.regime].cls}`}>{REGIME_META[a.regime].label}</span> <span className="dim">({a.playbook} · expires in {until(a.expiresAt)})</span>
+                  <div className="dim">{a.reason}</div>
+                </div>
+                <div className="row gap-4">
+                  <button className="btn sm primary" disabled={!!busy} onClick={() => run(`app-${a.id}`, () => api.approvePending(a.id), `Approved #${a.id}`).then(refreshNow)}>Approve</button>
+                  <button className="btn sm danger" disabled={!!busy} onClick={() => run(`rej-${a.id}`, () => api.rejectPending(a.id), `Rejected #${a.id}`).then(refreshNow)}>Reject</button>
+                </div>
+              </div>
+            ))}
+          </div>
+        </Panel>
+      )}
 
       <Panel title={<><Icon name="bolt" size={13} /> Autonomous execution pipeline (Hyperliquid L1)</>} hl
         actions={<span className="small muted mono">cycle #{p.cycle} · every {p.cycleSec}s · last {p.lastCycleMs} ms {ago(p.lastCycleAt)} · next in {until(p.nextCycleAt)}</span>}>
@@ -81,14 +112,14 @@ export function Company({ s }: { s: AppState }) {
       </Panel>
 
       <div className="grid g3">
-        <Panel title="Boss · final authority" hl actions={<span className="badge mut">{s.ai.mode === "control" ? "AI in control" : s.ai.mode === "advisory" ? "AI advisory" : "rules only"}</span>}>
+        <Panel title="Boss & Shield · emergency brake" hl actions={<span className="badge mut">{s.ai.mode === "control" ? "AI in control" : s.ai.mode === "advisory" ? "AI advisory" : "rules only"}</span>}>
           <div className="col">
             <div className="kv"><span>Directive</span><span>{s.directive ? s.directive.mode.toUpperCase() : "NORMAL"}</span></div>
             <div className="kv"><span>Autotrade</span><span>{s.bot.armed ? "armed" : "off"}</span></div>
             <div className="kv"><span>Bot positions</span><span>{Object.keys(s.bot.managed).length}</span></div>
             <div className="kv"><span>Peak equity</span><span>${s.bot.peakEquity.toFixed(2)}</span></div>
             <div className="kv"><span>AI calls 24h</span><span>{s.ai.calls24h} · {tokens(s.ai.tokens24h)} tok · {s.ai.failures24h} failed</span></div>
-            <div className="dim small">The Boss approves or rejects every sized trade and can halt the company. Hard limits (stop loss, leverage caps, daily loss limit, kill switch) are enforced in code and cannot be overridden by any model.</div>
+            <div className="dim small">Shield checks drawdown, daily loss, stop loss, size, price freshness and duplicates before EVERY order. Hard limits cannot be overridden by any model.</div>
           </div>
         </Panel>
         <Panel title="CEO · strategy" actions={<button className="btn sm" disabled={!!busy} onClick={() => run("ceo", () => api.runCeo(), "CEO plan updated").then(refreshNow)}><Icon name="refresh" size={12} />Re-plan</button>}>
@@ -108,38 +139,43 @@ export function Company({ s }: { s: AppState }) {
             </div>
           )}
         </Panel>
-        <Panel title="Auditor · compliance" actions={<button className="btn sm" disabled={!!busy} onClick={() => run("audit", () => api.runAudit(), "Audit complete").then(refreshNow)}><Icon name="check" size={12} />Audit now</button>}>
-          {!s.audit ? <div className="empty">No audit yet</div> : (
-            <div className="col">
-              <div className="row wrap">
-                <span className="mono" style={{ fontSize: 26, lineHeight: 1, color: ["A", "B"].includes(s.audit.grade) ? "var(--up)" : s.audit.grade === "C" ? "var(--warn)" : "var(--down)" }}>{s.audit.grade}</span>
-                <span className={`badge ${s.audit.recommendation === "continue" ? "ok" : s.audit.recommendation === "pause" ? "bad" : "warn"}`}>{s.audit.recommendation}</span>
-                <span className="dim small right">{ago(s.audit.at)} · {s.audit.source}</span>
-              </div>
-              <div className="small">{s.audit.summary}</div>
-              {s.audit.issues.map((x, i) => <div key={i} className="small warn-t">• {x}</div>)}
-              <div className="dim small">Every order also passes a deterministic pre-trade audit: side, R:R, liquidation distance, caps, price drift and signal freshness.</div>
-            </div>
-          )}
+        <Panel title="Exam Gate & Night Shift" actions={
+          <div className="row gap-4">
+            <button className="btn sm" disabled={!!busy} onClick={() => run("ns", () => api.runNightShift(), "Night Shift report written").then((r) => { if (r) setDocModal({ title: `Night Shift (${r.summary.reportPath})`, body: r.markdown }); refreshNow(); })}>Night Shift</button>
+            <button className="btn sm" disabled={!!busy} onClick={() => run("nsr", () => api.nightShiftReport()).then((r) => r && setDocModal({ title: r.reportPath, body: r.markdown ?? "No Night Shift report generated yet." }))}>Report</button>
+          </div>
+        }>
+          <div className="col">
+            <div className="kv"><span>Walk-Forward Exam</span><span className={s.exam ? (s.exam.passed ? "up" : "down") : "muted"}>{s.exam ? `${s.exam.passed ? "PASS" : "FAIL"} (${s.exam.coin} ${s.exam.interval})` : "not run — open Trade → Backtest"}</span></div>
+            {s.exam && (
+              <>
+                <div className="kv"><span>Bot vs Buy &amp; Hold</span><span>{s.exam.totalBotReturnPct.toFixed(2)}% vs {s.exam.totalBenchmarkReturnPct.toFixed(2)}%</span></div>
+                <div className="kv"><span>Max DD (Bot / B&amp;H)</span><span>{s.exam.maxBotDrawdownPct.toFixed(2)}% / {s.exam.maxBenchmarkDrawdownPct.toFixed(2)}%</span></div>
+                {!s.exam.passed && s.exam.reasons[0] && <div className="small down">• {s.exam.reasons[0]}</div>}
+              </>
+            )}
+            <div className="kv"><span>Night Shift (02:00 UTC)</span><span>{s.nightShift ? `${s.nightShift.proposalsCount} proposal(s) · ${ago(s.nightShift.at)}` : "waiting"}</span></div>
+            <div className="dim small">{s.nightShift ? s.nightShift.summary : "Reviews every trade nightly and writes tested improvements to reports/improvements.md without auto-applying."}</div>
+          </div>
         </Panel>
       </div>
 
       <div className="grid g2">
-        <Panel title="Signals" flush actions={<span className="dim small">quant score −1 … +1 on closed bars</span>}>
+        <Panel title="Signals & 4-Regime Playbooks" flush actions={<span className="dim small">calm · ranging · nervous · free fall</span>}>
           <div className="scroll" style={{ maxHeight: 340 }}>
             <table>
-              <thead><tr><th>Market</th><th className="l">Regime</th><th>Score</th><th>Action</th><th>Price</th><th className="l">Lead factor</th></tr></thead>
+              <thead><tr><th>Market</th><th className="l">Regime</th><th className="l">Playbook</th><th>Score</th><th>Action</th><th>Price</th></tr></thead>
               <tbody>
                 {Object.values(s.signals).sort((a, b) => Math.abs(b.score) - Math.abs(a.score)).map((g) => {
-                  const lead = [...g.factors].sort((a, b) => Math.abs(b.value * b.weight) - Math.abs(a.value * a.weight))[0];
+                  const rm = REGIME_META[g.regime] ?? { cls: "mut", label: g.regime };
                   return (
                     <tr key={g.coin} title={g.reason}>
                       <td style={{ fontFamily: "var(--sans)", fontWeight: 600 }}>{g.coin}</td>
-                      <td className="l muted">{g.regime}</td>
+                      <td className="l"><span className={`badge ${rm.cls}`}>{rm.label}</span></td>
+                      <td className="l muted small">{g.playbook}</td>
                       <td><ScoreBar v={g.score} /> <span className={g.score > 0 ? "up" : g.score < 0 ? "down" : ""}>{g.score.toFixed(2)}</span></td>
                       <td className={g.action === "long" ? "up" : g.action === "short" ? "down" : "muted"}>{g.action}</td>
                       <td>{px(g.price)}</td>
-                      <td className="l muted">{lead ? `${lead.name} ${lead.value.toFixed(2)}` : g.reason.slice(0, 40)}</td>
                     </tr>
                   );
                 })}
@@ -176,6 +212,11 @@ export function Company({ s }: { s: AppState }) {
       </div>
 
       {detail && <DecisionModal d={detail} onClose={() => setDetail(null)} />}
+      {docModal && (
+        <Modal title={docModal.title} onClose={() => setDocModal(null)}>
+          <pre className="small" style={{ whiteSpace: "pre-wrap", maxHeight: "65dvh", overflow: "auto", margin: 0 }}>{docModal.body}</pre>
+        </Modal>
+      )}
     </div>
   );
 }

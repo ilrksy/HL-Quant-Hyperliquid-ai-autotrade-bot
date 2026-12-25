@@ -19,12 +19,13 @@ export interface RiskParams {
 }
 
 // defaults sized for a $10 account against hyperliquid's $10 minimum order and base-tier fees
+// Shield brake: stop trading for the UTC day at -3%, hard kill switch at -15% drawdown from peak
 export const defaultRiskParams: RiskParams = {
   riskPerTradePct: 0.02,
   maxLeverage: 5,
   maxPositions: 1,
-  dailyLossLimitPct: 0.06,
-  maxDrawdownPct: 0.2,
+  dailyLossLimitPct: 0.03,
+  maxDrawdownPct: 0.15,
   stopAtr: 1.6,
   takeAtr: 3.2,
   breakevenAtR: 1,
@@ -127,6 +128,18 @@ export function trailStop(
   return next;
 }
 
+// strict UTC day index immune to host local timezone and DST shifts
+export function utcDayIndex(ms: number): number {
+  if (!Number.isFinite(ms)) throw new Error("invalid timestamp");
+  return Math.floor(ms / 86_400_000);
+}
+
+// YYYY-MM-DD in UTC for logs, daily resets and reports
+export function toUtcDateKey(ms: number): string {
+  if (!Number.isFinite(ms)) throw new Error("invalid timestamp");
+  return new Date(ms).toISOString().slice(0, 10);
+}
+
 // account figures the circuit breakers need
 export interface GuardState {
   equity: number;
@@ -143,4 +156,79 @@ export function riskGate(s: GuardState, r: RiskParams): { ok: boolean; reason: s
     return { ok: false, reason: `daily loss limit ${(r.dailyLossLimitPct * 100).toFixed(0)}% reached` };
   if (s.openPositions >= r.maxPositions) return { ok: false, reason: "max positions open" };
   return { ok: true, reason: "ok" };
+}
+
+// order details verified by Shield immediately before EVERY order leaves the system
+export interface ShieldOrderInput {
+  coin: string;
+  side: Side;
+  size: number;
+  price: number;
+  stopPx?: number | null;
+  takePx?: number | null;
+  leverage: number;
+  reduceOnly?: boolean;
+  priceAgeMs?: number;
+  maxPriceAgeMs?: number;
+  duplicate?: boolean;
+  halted?: string | null;
+  requireStop?: boolean;
+}
+
+// deterministic verdict from Shield; killSwitch=true signals caller to flatten & disarm immediately
+export interface ShieldVerdict {
+  ok: boolean;
+  killSwitch: boolean;
+  reasons: string[];
+}
+
+// Shield: checked before EVERY order — validates kill switch, drawdown, daily loss, size, stops, leverage, staleness and duplicates
+export function shieldCheck(order: ShieldOrderInput, guard: GuardState, r: RiskParams): ShieldVerdict {
+  const reasons: string[] = [];
+  let killSwitch = false;
+
+  if (!order.reduceOnly) {
+    if (order.halted) reasons.push(`kill switch active: ${order.halted}`);
+    const gate = riskGate(guard, r);
+    if (!gate.ok) {
+      reasons.push(gate.reason);
+      if (gate.reason.startsWith("KILL")) killSwitch = true;
+    }
+    if (order.duplicate) reasons.push(`duplicate order blocked for ${order.coin}`);
+  }
+
+  if (!Number.isFinite(order.price) || order.price <= 0) reasons.push("invalid or missing live price");
+  if (
+    order.priceAgeMs !== undefined &&
+    order.maxPriceAgeMs !== undefined &&
+    Number.isFinite(order.priceAgeMs) &&
+    order.priceAgeMs > order.maxPriceAgeMs
+  ) {
+    reasons.push(`stale price feed (${Math.round(order.priceAgeMs / 1000)}s > ${Math.round(order.maxPriceAgeMs / 1000)}s)`);
+  }
+  if (!Number.isFinite(order.size) || order.size <= 0) reasons.push("invalid order size");
+  if (!order.reduceOnly && Number.isFinite(order.price) && Number.isFinite(order.size) && order.size * order.price < r.minNotional * 0.999) {
+    reasons.push(`order notional $${(order.size * order.price).toFixed(2)} below minimum $${r.minNotional}`);
+  }
+  if (!order.reduceOnly && (!Number.isFinite(order.leverage) || order.leverage < 1 || order.leverage > r.maxLeverage)) {
+    reasons.push(`leverage ${order.leverage}x exceeds limit ${r.maxLeverage}x`);
+  }
+
+  const dir = order.side === "long" ? 1 : -1;
+  if (!order.reduceOnly && order.requireStop !== false) {
+    if (!order.stopPx || !Number.isFinite(order.stopPx) || order.stopPx <= 0) {
+      reasons.push("missing stop loss");
+    } else if (Number.isFinite(order.price) && order.price > 0) {
+      if ((order.stopPx - order.price) * dir >= 0) reasons.push("stop loss on wrong side of entry");
+      const riskUsd = order.size * (Math.abs(order.price - order.stopPx) + order.price * r.takerFee * 2);
+      if (guard.equity > 0 && riskUsd > guard.equity * r.riskPerTradePct * 1.5 + 1e-9) {
+        reasons.push(`risk $${riskUsd.toFixed(3)} exceeds 1.5x budget`);
+      }
+    }
+  }
+  if (!order.reduceOnly && order.takePx && Number.isFinite(order.takePx) && Number.isFinite(order.price) && order.price > 0) {
+    if ((order.takePx - order.price) * dir <= 0) reasons.push("take profit on wrong side of entry");
+  }
+
+  return { ok: reasons.length === 0, killSwitch, reasons };
 }

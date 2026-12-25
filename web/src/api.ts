@@ -1,12 +1,12 @@
 import type { BacktestResult } from "../../core/backtest";
 import type { AccountSnapshot } from "../../server/broker";
 import type {
-  AiCallView, AiRole, AppState, AuditReport, CeoPlan, ChainLink, DecisionView, DeepPartial, EventView, PortfolioStats, PresetView,
-  ProviderView, RouteView, Settings, TradeView,
+  AiCallView, AiRole, AppState, AuditReport, CeoPlan, ChainLink, DecisionView, DeepPartial, EventView, ExamSummary,
+  NightShiftSummary, PortfolioStats, PresetView, ProviderView, RouteView, Settings, TradeView,
 } from "../../shared/types";
 
 // re-exported so pages import every server type from one module
-export type { AccountSnapshot, AppState, EventView };
+export type { AccountSnapshot, AppState, EventView, ExamSummary };
 
 // one saved server connection
 export interface Conn {
@@ -104,8 +104,9 @@ async function call<T>(method: string, path: string, body?: unknown, c: Conn | n
   if (!c) throw new ApiError(0, "not connected");
   let res: Response;
   try {
+    const longCall = path.startsWith("/api/backtest") || path.startsWith("/api/exam") || path.startsWith("/api/night-shift");
     res = await fetch(`${c.url}${path}`, {
-      method, body: body === undefined ? undefined : JSON.stringify(body), signal: AbortSignal.timeout(path.startsWith("/api/backtest") ? 120_000 : 30_000),
+      method, body: body === undefined ? undefined : JSON.stringify(body), signal: AbortSignal.timeout(longCall ? 120_000 : 30_000),
       headers: { "content-type": "application/json", "x-api-token": c.token },
     });
   } catch (e) {
@@ -133,13 +134,19 @@ export async function probe(c: Conn): Promise<{ version: string; mode: string }>
 // typed endpoint map
 export const api = {
   state: () => call<AppState>("GET", "/api/state"),
-  arm: (confirm = false) => call("POST", "/api/bot/arm", { confirm }),
+  arm: (confirm = false, force = false) => call("POST", "/api/bot/arm", { confirm, force }),
   disarm: () => call("POST", "/api/bot/disarm", {}),
   kill: () => call("POST", "/api/bot/kill", {}),
   cycle: () => call("POST", "/api/bot/cycle", {}),
   runCeo: () => call<CeoPlan>("POST", "/api/ceo/run", {}),
   runAudit: () => call<AuditReport>("POST", "/api/audit/run", {}),
   runDeep: () => call("POST", "/api/deep/run", {}),
+  approvePending: (id: string) => call<{ ok: boolean; filledSize: number; avgPx: number }>("POST", `/api/approvals/${encodeURIComponent(id)}/approve`, {}),
+  rejectPending: (id: string, reason?: string) => call("POST", `/api/approvals/${encodeURIComponent(id)}/reject`, { reason }),
+  runNightShift: () => call<{ summary: NightShiftSummary; markdown: string }>("POST", "/api/night-shift/run", {}),
+  nightShiftReport: () => call<{ reportPath: string; markdown: string | null; summary: NightShiftSummary | null }>("GET", "/api/night-shift/report"),
+  rules: () => call<{ markdown: string }>("GET", "/api/rules"),
+  digest: () => call<{ text: string }>("GET", "/api/digest"),
   settings: () => call<Settings>("GET", "/api/settings"),
   saveSettings: (patch: DeepPartial<Settings>) => call<Settings>("PATCH", "/api/settings", patch),
   presets: () => call<PresetView[]>("GET", "/api/ai/presets"),
@@ -164,6 +171,7 @@ export const api = {
   cancel: (coin: string, oid: number) => call("POST", "/api/cancel", { coin, oid }),
   resetPaper: (equity: number) => call("POST", "/api/paper/reset", { equity }),
   backtest: (coin: string, interval: string, days: number, equity: number) => call<BacktestResponse>("GET", `/api/backtest${qs({ coin, interval, days, equity })}`),
+  exam: (coin: string, interval: string, days: number, equity: number, folds = 4) => call<ExamSummary>("GET", `/api/exam${qs({ coin, interval, days, equity, folds })}`),
   telegramStatus: () => call<TelegramStatus>("GET", "/api/telegram/status"),
   telegramPair: () => call<{ code: string; until: number; bot: string | null }>("POST", "/api/telegram/pair", {}),
   telegramTest: () => call<{ chatId: string; ok: boolean; error: string | null }[]>("POST", "/api/telegram/test", {}),

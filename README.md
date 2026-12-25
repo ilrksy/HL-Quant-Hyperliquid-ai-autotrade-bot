@@ -140,16 +140,20 @@ Every request is logged (role, provider, key label, model, status, HTTP code, la
 
 | Control | Default | |
 |---|---|---|
+| 4-regime playbooks | `calm` · `ranging` · `nervous` · `free fall` | Switches between Trend Following (1.0× risk), Mean Reversion (0.75×), Defensive Breakout (0.5×, wider stops), and Capital Preservation (blocks longs and protects open longs in crashes). |
 | Risk per trade | 2 % of equity | Loss at the stop including round-trip taker fees. |
 | Fee/slippage filter | 0.2 R | Skips trades whose costs exceed 20 % of the stop distance — the main lesson from the backtests. |
 | Max leverage | 5× | Also capped by the coin's max and optional per-coin caps; auto mode targets a daily volatility budget. |
 | Max positions | 1 | Fits a $10 account with Hyperliquid's $10 minimum order. |
-| Daily loss limit | 6 % | No new entries until the next UTC day. |
-| Kill switch | 20 % from peak | Closes all bot positions and disarms. |
+| Daily loss limit (Shield) | 3 % | Stops new entries until the next UTC day (`00:00 UTC`). |
+| Kill switch (Shield) | 15 % from peak | Checked every cycle and before **every** order; closes all bot positions and disarms. |
+| Pre-order Shield checks | always | Blocks stale price feeds, duplicate/in-flight orders, missing stops, and invalid sizes; syncs stops on partial fills and market-closes on missed stops. |
+| Walk-Forward Exam gate | required in live / opt-in in paper | Rolling train → unseen out-of-sample test with fees, slippage and funding vs. Buy & Hold (`npm run exam`). Refuses to trade if it fails. |
+| Night Shift review | 02:00 UTC daily | Reviews trades and Shield alerts, tests candidate patches, and writes `reports/improvements.md` without auto-applying (`npm run night-shift`). |
 | Loss cooldown | 30 min per coin | |
 | Exchange-side stop | always | Live TP/SL are reduce-only trigger orders on Hyperliquid, so they survive a server crash. |
 
-Hard limits are code, not prompts: no model output can change them.
+Hard limits are code, not prompts: no model output can change them. Verify failure handling before 24/7 deployment with `npm run stress-test`.
 
 ## Quick start
 

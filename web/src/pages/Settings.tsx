@@ -43,7 +43,7 @@ export function Settings({ s, conn, onDisconnect }: { s: AppState; conn: Conn; o
     <div className="page">
       <div className="page-h"><h1>Settings</h1><span className="muted small">Stored on the server and applied on the next cycle; every device sees the same values.</span></div>
 
-      <Panel title="Autotrade" actions={actions("bot")}>
+      <Panel title="Autotrade & Safety Gates" actions={actions("bot")}>
         <div className="fields">
           <Field label="Cycle frequency (s)" hint="5–300"><Num value={d.bot.cycleSec} onChange={(v) => set("bot", { cycleSec: v })} /></Field>
           <Field label="Signal interval"><Seg value={d.bot.interval} onChange={(v) => set("bot", { interval: v })} options={["1m", "5m", "15m"]} /></Field>
@@ -56,23 +56,48 @@ export function Settings({ s, conn, onDisconnect }: { s: AppState; conn: Conn; o
             </>}
           <Field label="Max spread (bp)"><Num value={d.bot.maxSpreadBps} onChange={(v) => set("bot", { maxSpreadBps: v })} /></Field>
           <Field label="Time stop (hours)" hint="0 = off"><Num value={d.bot.maxHoldHours} onChange={(v) => set("bot", { maxHoldHours: v })} /></Field>
+          <Field label="Max price feed age (s)" hint="Shield rejects stale feeds"><Num value={d.bot.maxPriceAgeSec} onChange={(v) => set("bot", { maxPriceAgeSec: v })} /></Field>
+          <Field label="Require Walk-Forward Exam pass" hint="blocks trading if exam fails"><div className="row" style={{ height: 30 }}><Toggle on={d.bot.requireExamPass} onChange={(v) => set("bot", { requireExamPass: v })} /></div></Field>
+          <Field label="Require manual trade approval" hint="queue audited trades for approval"><div className="row" style={{ height: 30 }}><Toggle on={d.bot.requireApproval} onChange={(v) => set("bot", { requireApproval: v })} /></div></Field>
           <Field label="Resume armed after restart"><div className="row" style={{ height: 30 }}><Toggle on={d.bot.resumeOnRestart} onChange={(v) => set("bot", { resumeOnRestart: v })} /></div></Field>
         </div>
       </Panel>
 
-      <Panel title="Risk limits" actions={actions("risk")}>
+      <Panel title="Shield Emergency Brake & Risk Limits" actions={actions("risk")}>
         <div className="fields">
           <Field label="Risk per trade (%)" hint="loss if the stop is hit, incl. fees"><Num value={d.risk.riskPerTradePct} scale={100} step={0.1} onChange={(v) => set("risk", { riskPerTradePct: v })} /></Field>
           <Field label="Max leverage (x)"><Num value={d.risk.maxLeverage} onChange={(v) => set("risk", { maxLeverage: v })} /></Field>
           <Field label="Max positions"><Num value={d.risk.maxPositions} onChange={(v) => set("risk", { maxPositions: v })} /></Field>
-          <Field label="Daily loss limit (%)"><Num value={d.risk.dailyLossLimitPct} scale={100} onChange={(v) => set("risk", { dailyLossLimitPct: v })} /></Field>
-          <Field label="Kill switch drawdown (%)" hint="from equity peak"><Num value={d.risk.maxDrawdownPct} scale={100} onChange={(v) => set("risk", { maxDrawdownPct: v })} /></Field>
+          <Field label="Daily loss limit (%)" hint="Shield default 3%"><Num value={d.risk.dailyLossLimitPct} scale={100} step={0.5} onChange={(v) => set("risk", { dailyLossLimitPct: v })} /></Field>
+          <Field label="Kill switch drawdown (%)" hint="Shield default 15% from peak"><Num value={d.risk.maxDrawdownPct} scale={100} step={1} onChange={(v) => set("risk", { maxDrawdownPct: v })} /></Field>
           <Field label="Stop distance (ATR)"><Num value={d.risk.stopAtr} step={0.1} onChange={(v) => set("risk", { stopAtr: v })} /></Field>
           <Field label="Take profit (ATR)"><Num value={d.risk.takeAtr} step={0.1} onChange={(v) => set("risk", { takeAtr: v })} /></Field>
           <Field label="Breakeven after (R)"><Num value={d.risk.breakevenAtR} step={0.1} onChange={(v) => set("risk", { breakevenAtR: v })} /></Field>
           <Field label="Trailing distance (ATR)"><Num value={d.risk.trailAtr} step={0.1} onChange={(v) => set("risk", { trailAtr: v })} /></Field>
           <Field label="Loss cooldown (min)"><Num value={d.risk.cooldownMin} onChange={(v) => set("risk", { cooldownMin: v })} /></Field>
           <Field label="Max cost (R)" hint="skip trades where fees+slippage exceed this share of the stop"><Num value={d.risk.maxCostR} step={0.05} onChange={(v) => set("risk", { maxCostR: v })} /></Field>
+        </div>
+      </Panel>
+
+      <Panel title="4-Regime Strategy Playbooks" actions={actions("strategy")}>
+        <div className="fields">
+          <Field label="Entry threshold" hint="0.05–1.0"><Num value={d.strategy.entryThreshold} step={0.05} onChange={(v) => set("strategy", { entryThreshold: v })} /></Field>
+          <Field label="Calm trend ADX"><Num value={d.strategy.adxTrend} onChange={(v) => set("strategy", { adxTrend: v })} /></Field>
+          <Field label="Ranging chop floor ADX"><Num value={d.strategy.adxChop} onChange={(v) => set("strategy", { adxChop: v })} /></Field>
+          <Field label="Min ATR (%)"><Num value={d.strategy.minAtrPct} scale={100} step={0.02} onChange={(v) => set("strategy", { minAtrPct: v })} /></Field>
+          <Field label="Nervous vol ratio" hint="ATR / baseline ATR"><Num value={d.strategy.nervousVolRatio} step={0.1} onChange={(v) => set("strategy", { nervousVolRatio: v })} /></Field>
+          <Field label="Nervous ATR (%)"><Num value={d.strategy.nervousAtrPct} scale={100} step={0.1} onChange={(v) => set("strategy", { nervousAtrPct: v })} /></Field>
+          <Field label="Free fall drop (%)" hint="from recent 12-bar high"><Num value={d.strategy.freeFallDropPct} scale={100} step={0.5} onChange={(v) => set("strategy", { freeFallDropPct: v })} /></Field>
+          <Field label="Free fall vol ratio"><Num value={d.strategy.freeFallVolRatio} step={0.1} onChange={(v) => set("strategy", { freeFallVolRatio: v })} /></Field>
+          <Field label="Allow shorts during free fall" hint="off = pure capital preservation"><div className="row" style={{ height: 30 }}><Toggle on={d.strategy.allowCrashShorts} onChange={(v) => set("strategy", { allowCrashShorts: v })} /></div></Field>
+        </div>
+      </Panel>
+
+      <Panel title="Night Shift (02:00 Post-Mortem)" actions={actions("nightShift")}>
+        <div className="fields">
+          <Field label="Enabled"><div className="row" style={{ height: 30 }}><Toggle on={d.nightShift.enabled} onChange={(v) => set("nightShift", { enabled: v })} /></div></Field>
+          <Field label="Run hour (UTC)" hint="0–23 (default 2 = 02:00 UTC)"><Num value={d.nightShift.hourUtc} onChange={(v) => set("nightShift", { hourUtc: v })} /></Field>
+          <Field label="Report file" className="span2" hint="Relative markdown path; proposals are NEVER applied automatically"><input className="input" value={d.nightShift.reportPath} onChange={(e) => set("nightShift", { reportPath: e.target.value })} /></Field>
         </div>
       </Panel>
 

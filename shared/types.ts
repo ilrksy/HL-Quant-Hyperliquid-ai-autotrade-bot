@@ -1,6 +1,6 @@
 import type { RiskParams } from "../core/risk";
 import type { StrategyParams } from "../core/strategy";
-import type { Regime, Side, Signal } from "../core/types";
+import type { PlaybookId, Regime, Side, Signal } from "../core/types";
 import type { AccountSnapshot } from "../server/broker";
 
 // roles that may call a language model; every other agent is deterministic
@@ -21,6 +21,9 @@ export interface Settings {
     maxSpreadBps: number;
     maxHoldHours: number;
     resumeOnRestart: boolean;
+    requireExamPass: boolean; // refuse to trade unless the latest walk-forward exam passed
+    requireApproval: boolean; // queue audited orders for explicit human approval before execution
+    maxPriceAgeSec: number; // Shield rejects orders when price feed is older than this
   };
   risk: RiskParams;
   strategy: StrategyParams;
@@ -35,6 +38,11 @@ export interface Settings {
     deepResearch: { enabled: boolean; intervalMin: number; maxTokens: number };
   };
   intel: { sentiment: boolean; news: boolean; macro: boolean; crossFunding: boolean };
+  nightShift: {
+    enabled: boolean;
+    hourUtc: number; // UTC hour (0..23) to run nightly post-mortem (default 02:00)
+    reportPath: string; // where ready-to-apply proposals are written (never auto-applied)
+  };
   telegram: {
     enabled: boolean;
     token: string;
@@ -150,6 +158,7 @@ export interface DecisionView {
   side: Side;
   score: number;
   regime: Regime;
+  playbook?: PlaybookId;
   stage: StageId;
   outcome: "executed" | "rejected" | "skipped" | "advisory" | "error";
   reason: string;
@@ -327,6 +336,79 @@ export interface AiSummary {
   failures24h: number;
 }
 
+// one out-of-sample walk-forward exam period
+export interface ExamPeriodView {
+  period: number;
+  trainFrom: number;
+  trainTo: number;
+  testFrom: number;
+  testTo: number;
+  tunedParams: { entryThreshold: number; adxTrend: number };
+  botReturnPct: number;
+  benchmarkReturnPct: number;
+  botMaxDrawdownPct: number;
+  benchmarkMaxDrawdownPct: number;
+  trades: number;
+  winRate: number;
+  profitFactor: number;
+  feesUsd: number;
+  fundingUsd: number;
+  regimesSeen: Regime[];
+  beatReturn: boolean;
+  smallerDrawdown: boolean;
+  passed: boolean;
+}
+
+// persisted summary of the latest walk-forward exam used by the exam gate
+export interface ExamSummary {
+  coin: string;
+  interval: string;
+  evaluatedAt: number;
+  configHash: string;
+  passed: boolean;
+  reasons: string[];
+  totalBotReturnPct: number;
+  totalBenchmarkReturnPct: number;
+  maxBotDrawdownPct: number;
+  maxBenchmarkDrawdownPct: number;
+  totalTrades: number;
+  totalFeesUsd: number;
+  totalFundingUsd: number;
+  periodsPassed: number;
+  periodsTotal: number;
+  periods: ExamPeriodView[];
+  tableMarkdown: string;
+}
+
+// audited trade waiting for explicit human approval when requireApproval is enabled
+export interface PendingApprovalView {
+  id: string;
+  createdAt: number;
+  expiresAt: number;
+  coin: string;
+  side: Side;
+  regime: Regime;
+  playbook: PlaybookId;
+  size: number;
+  refPx: number;
+  notional: number;
+  leverage: number;
+  stopPx: number;
+  takePx: number;
+  riskUsd: number;
+  reason: string;
+  confidence: number;
+}
+
+// latest nightly post-mortem report status (never auto-applied)
+export interface NightShiftSummary {
+  at: number;
+  reportPath: string;
+  tradesReviewed: number;
+  proposalsCount: number;
+  summary: string;
+}
+
 // everything the dashboard needs on each refresh
 export interface AppState {
   version: string;
@@ -341,6 +423,9 @@ export interface AppState {
   ceo: CeoPlan | null;
   directive: BossDirective | null;
   audit: AuditReport | null;
+  exam: ExamSummary | null;
+  pendingApprovals: PendingApprovalView[];
+  nightShift: NightShiftSummary | null;
   signals: Record<string, Signal>;
   intel: IntelView;
   ai: AiSummary;

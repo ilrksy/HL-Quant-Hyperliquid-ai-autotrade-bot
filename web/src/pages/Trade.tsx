@@ -136,37 +136,78 @@ function Drawer({ s, coin }: { s: AppState; coin: string }) {
   );
 }
 
-// runs the live strategy and risk settings over recent exchange history with fees and slippage
+// runs either a single replay or the rolling walk-forward exam on real exchange history
 function Backtest({ coin: initial }: { coin: string }) {
   const [coin, setCoin] = useState(initial);
   const [interval, setIntervalV] = useState("15m");
-  const [days, setDays] = useState(14);
-  const [equity, setEquity] = useState(10);
+  const [days, setDays] = useState(30);
+  const [equity, setEquity] = useState(100);
+  const [folds, setFolds] = useState(4);
   const [res, setRes] = useState<BacktestResponse | null>(null);
+  const [exam, setExam] = useState<Awaited<ReturnType<typeof api.exam>> | null>(null);
   const { busy, run } = useAction();
   useEffect(() => setCoin(initial), [initial]);
   return (
     <div className="pad col gap-12">
       <div className="row wrap" style={{ alignItems: "flex-end" }}>
-        <Field label="Market"><input className="input" style={{ width: 110 }} value={coin} onChange={(e) => setCoin(e.target.value)} /></Field>
+        <Field label="Market"><input className="input" style={{ width: 100 }} value={coin} onChange={(e) => setCoin(e.target.value)} /></Field>
         <Field label="Interval"><Seg value={interval} onChange={setIntervalV} options={["1m", "5m", "15m"]} /></Field>
-        <Field label="Days"><input className="input" style={{ width: 80 }} type="number" value={days} onChange={(e) => setDays(Number(e.target.value))} /></Field>
-        <Field label="Start equity"><input className="input" style={{ width: 90 }} type="number" value={equity} onChange={(e) => setEquity(Number(e.target.value))} /></Field>
-        <button className="btn primary" disabled={!!busy} onClick={() => run("bt", () => api.backtest(coin, interval, days, equity)).then((r) => r && setRes(r))}>{busy ? "Running…" : "Run backtest"}</button>
-        <span className="dim tiny grow" style={{ minWidth: 220 }}>Quant layer only (AI is not replayed). Uses your risk settings, taker fees and slippage; Hyperliquid keeps ~5000 bars per interval. Past results do not predict future returns.</span>
+        <Field label="Days"><input className="input" style={{ width: 72 }} type="number" value={days} onChange={(e) => setDays(Number(e.target.value))} /></Field>
+        <Field label="Start equity"><input className="input" style={{ width: 84 }} type="number" value={equity} onChange={(e) => setEquity(Number(e.target.value))} /></Field>
+        <Field label="Exam folds"><input className="input" style={{ width: 64 }} type="number" value={folds} onChange={(e) => setFolds(Number(e.target.value))} /></Field>
+        <button className="btn primary" disabled={!!busy} onClick={() => run("exam", () => api.exam(coin, interval, days, equity, folds)).then((r) => { if (r) { setExam(r); setRes(null); refreshNow(); } })}>{busy === "exam" ? "Testing…" : "Run Walk-Forward Exam"}</button>
+        <button className="btn" disabled={!!busy} onClick={() => run("bt", () => api.backtest(coin, interval, days, equity)).then((r) => { if (r) { setRes(r); setExam(null); } })}>{busy === "bt" ? "Running…" : "Single backtest"}</button>
+        <span className="dim tiny grow" style={{ minWidth: 220 }}>Walk-Forward Exam tunes on each historical stretch and tests on the next unseen stretch with fees, slippage &amp; funding against Buy &amp; Hold. Never peeks ahead.</span>
       </div>
+
+      {exam && (
+        <div className="col gap-12">
+          <div className={`msg ${exam.passed ? "ok" : "err"}`}>
+            <b>{exam.passed ? "EXAM PASSED — cleared to trade" : "EXAM FAILED — REFUSING TO TRADE"}</b>{" "}
+            <span className="dim">({exam.coin} {exam.interval} · {exam.periodsPassed}/{exam.periodsTotal} unseen periods passed)</span>
+            {exam.reasons.map((r, i) => <div key={i} className="small">• {r}</div>)}
+          </div>
+          <div className="stats">
+            <Stat k="Bot OOS return" v={pct(exam.totalBotReturnPct)} tone={tone(exam.totalBotReturnPct)} s={`B&H ${pct(exam.totalBenchmarkReturnPct)}`} />
+            <Stat k="Bot max DD" v={`${exam.maxBotDrawdownPct.toFixed(2)}%`} tone="down" s={`B&H DD ${exam.maxBenchmarkDrawdownPct.toFixed(2)}%`} />
+            <Stat k="Periods passed" v={`${exam.periodsPassed}/${exam.periodsTotal}`} tone={exam.passed ? "up" : "down"} />
+            <Stat k="Trades" v={exam.totalTrades} s={`costs $${(exam.totalFeesUsd + exam.totalFundingUsd).toFixed(3)}`} />
+          </div>
+          <table>
+            <thead><tr><th>#</th><th className="l">Test window (UTC)</th><th>Tuned</th><th>Bot ret</th><th>B&amp;H ret</th><th>Bot DD</th><th>B&amp;H DD</th><th>Trades</th><th>Costs</th><th className="l">Regimes</th><th>Verdict</th></tr></thead>
+            <tbody>
+              {exam.periods.map((p) => (
+                <tr key={p.period}>
+                  <td>{p.period}</td>
+                  <td className="l muted small">{new Date(p.testFrom).toISOString().slice(0, 10)} → {new Date(p.testTo).toISOString().slice(0, 10)}</td>
+                  <td className="muted small">{p.tunedParams.entryThreshold.toFixed(2)}/{p.tunedParams.adxTrend}</td>
+                  <td className={tone(p.botReturnPct)}>{pct(p.botReturnPct)}</td>
+                  <td className={tone(p.benchmarkReturnPct)}>{pct(p.benchmarkReturnPct)}</td>
+                  <td className="down">{p.botMaxDrawdownPct.toFixed(2)}%</td>
+                  <td className="muted">{p.benchmarkMaxDrawdownPct.toFixed(2)}%</td>
+                  <td>{p.trades}</td>
+                  <td className="muted">${(p.feesUsd + p.fundingUsd).toFixed(3)}</td>
+                  <td className="l muted small">{p.regimesSeen.join(", ")}</td>
+                  <td><span className={`badge ${p.passed ? "ok" : "bad"}`}>{p.passed ? "PASS" : "FAIL"}</span></td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+
       {res && (
         <>
           <div className="stats">
             <Stat k="Return" v={pct(res.returnPct)} tone={tone(res.returnPct)} s={`${usd(res.startEquity)} → ${usd(res.endEquity)}`} />
-            <Stat k="Trades" v={res.trades.length} s={`${res.bars} bars`} />
+            <Stat k="Buy & Hold" v={pct(res.benchmarkReturnPct)} tone={tone(res.benchmarkReturnPct)} s={`DD ${res.benchmarkMaxDrawdownPct.toFixed(2)}%`} />
+            <Stat k="Trades" v={res.trades.length} s={`${res.bars} bars · fees+fund $${(res.totalFees + res.totalFunding).toFixed(3)}`} />
             <Stat k="Win rate" v={`${(res.winRate * 100).toFixed(1)}%`} />
             <Stat k="Profit factor" v={Number.isFinite(res.profitFactor) ? res.profitFactor.toFixed(2) : "∞"} />
-            <Stat k="Avg R" v={res.avgR.toFixed(2)} tone={tone(res.avgR)} />
             <Stat k="Max drawdown" v={`${res.maxDrawdownPct.toFixed(2)}%`} tone="down" />
           </div>
           <LineChart data={res.equityCurve.map((p) => ({ t: p.t, v: p.equity }))} color="#6aa6f8" height={220} />
-          {res.trades.length === 0 && <div className="msg">No trades: the cost, regime and risk filters rejected every setup in this window.</div>}
+          {res.trades.length === 0 && <div className="msg">No trades: the cost, 4-regime and Shield risk filters rejected every setup in this window.</div>}
         </>
       )}
     </div>
